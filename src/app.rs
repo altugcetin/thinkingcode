@@ -2453,7 +2453,7 @@ impl App {
                 if c.name == "account" && ("oto".contains(&q) || "auto".contains(&q)) {
                     out.push(Suggestion {
                         insert: "/account auto".into(),
-                        label: "oto".into(),
+                        label: "auto".into(),
                         hint: String::new(),
                         desc: "the best available account is picked".into(),
                         logo: None,

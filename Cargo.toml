@@ -1,9 +1,10 @@
 [package]
 name = "thinkingcode"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Claude Code and Codex in one terminal: shared projects, many accounts, lossless switching"
 repository = "https://github.com/altugcetin/thinkingcode"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]
