@@ -1036,6 +1036,7 @@ impl App {
                         window: 0,
                         used_at: imp.updated,
                         floor: 0,
+                        packer: 0,
                     });
                     let tid = thread.id.clone();
                     self.store.insert_thread(thread);
@@ -4354,7 +4355,7 @@ impl App {
             context: 0,
             window: 0,
         };
-        let mut packed: Option<(transfer::PackStats, u64, bool)> = None;
+        let mut packed: Option<(transfer::PackStats, u64, bool, u64)> = None;
         self.repack_next.remove(tid);
         let transferred = match target.harness {
             Harness::Claude => {
@@ -4393,8 +4394,7 @@ impl App {
                 } else {
                     repack.unwrap_or(Pack::LIGHT)
                 };
-                let ceiling =
-                    (self.window(tid, Harness::Claude, 0) * 6 / 10).min(CLAUDE_PACK_AT * 3 / 4);
+                let fit = App::pack_at(Harness::Claude, self.window(tid, Harness::Claude, 0)) / 2;
                 let (session, resume, transferred) = match reuse {
                     Some(b) => (b.native_id, true, false),
                     None if prior.is_empty() => (new_id(), false, false),
@@ -4404,37 +4404,14 @@ impl App {
                         &prior,
                         &self.claude_version,
                         pack,
-                    )
-                    .and_then(|(s, stats)| {
-                        let size = std::fs::metadata(transfer::claude_session_path(
-                            &acct.home,
-                            &project.path,
-                            &s,
-                        ))
-                        .map(|m| m.len().saturating_sub(stats.images as u64))
-                        .unwrap_or(0);
-                        if pack != Pack::OFF && pack != Pack::MAX && size / 3 > ceiling {
-                            let _ = std::fs::remove_file(transfer::claude_session_path(
-                                &acct.home,
-                                &project.path,
-                                &s,
-                            ));
-                            transfer::write_claude_session(
-                                &acct.home,
-                                &project.path,
-                                &prior,
-                                &self.claude_version,
-                                Pack::MAX,
-                            )
-                        } else {
-                            Ok((s, stats))
-                        }
-                    }) {
-                        Ok((s, stats)) => {
+                        fit,
+                    ) {
+                        Ok((s, stats, tokens)) => {
                             packed = Some((
                                 stats,
                                 candidate.as_ref().map(|b| b.context).unwrap_or(0),
                                 repack.is_some(),
+                                tokens,
                             ));
                             (s, true, repack.is_none())
                         }
@@ -4528,27 +4505,19 @@ impl App {
                 };
                 let fresh_thread = reuse.is_none() && !prior.is_empty();
                 let transferred = fresh_thread && repack.is_none();
-                let limit = candidate
+                let window = candidate
                     .as_ref()
                     .map(|b| b.window)
                     .filter(|w| *w > 0)
-                    .unwrap_or(258_400)
-                    * 6
-                    / 10;
+                    .unwrap_or(258_400);
+                let fit = App::pack_at(Harness::Codex, window) / 2;
                 let inject = if fresh_thread {
-                    let (mut items, mut stats) = transfer::codex_items(&prior, pack);
-                    let size = items
-                        .iter()
-                        .map(|i| i.to_string().len())
-                        .sum::<usize>()
-                        .saturating_sub(stats.images);
-                    if pack != Pack::OFF && pack != Pack::MAX && (size / 4) as u64 > limit {
-                        (items, stats) = transfer::codex_items(&prior, Pack::MAX);
-                    }
+                    let (items, stats, tokens) = transfer::codex_fit(&prior, pack, fit);
                     packed = Some((
                         stats,
                         candidate.as_ref().map(|b| b.context).unwrap_or(0),
                         repack.is_some(),
+                        tokens,
                     ));
                     items
                 } else {
@@ -4605,7 +4574,7 @@ impl App {
         let n = prior.len();
         let archive = packed
             .filter(|p| p.0.saved())
-            .map(|(st, _, _)| {
+            .map(|(st, _, _, _)| {
                 let mut parts = Vec::new();
                 if st.archived > 0 {
                     parts.push(format!("{} items", st.archived));
@@ -4620,14 +4589,21 @@ impl App {
                 )
             })
             .unwrap_or_default();
-        if let Some((_, before, true)) = packed {
+        if let Some((_, before, true, after)) = packed {
             let was = if before > 0 {
-                format!(" · previous context {}", crate::model::fmt_tokens(before))
+                format!(
+                    " · {} → ~{} tokens",
+                    crate::model::fmt_tokens(before),
+                    crate::model::fmt_tokens(after)
+                )
             } else {
-                String::new()
+                format!(" · ~{} tokens", crate::model::fmt_tokens(after))
             };
             self.notice(tid, format!("♻ repacked losslessly{was}{archive}"), true);
         } else if transferred {
+            let size = packed
+                .map(|p| format!(" (~{} tokens)", crate::model::fmt_tokens(p.3)))
+                .unwrap_or_default();
             let from = last_origin
                 .as_ref()
                 .map(|o| {
@@ -4638,7 +4614,7 @@ impl App {
             self.notice(
                 tid,
                 format!(
-                    "⇄ {from}{now_desc} · {n} messages of context carried over in full{archive}"
+                    "⇄ {from}{now_desc} · {n} messages of context carried over in full{size}{archive}"
                 ),
                 true,
             );
@@ -4676,7 +4652,9 @@ impl App {
             Harness::Claude => 3_600i64,
             Harness::Codex => 1_800i64,
         };
-        if b.context >= hot && b.context >= b.floor + b.floor / 2 {
+        if b.context >= hot
+            && (b.packer < crate::model::PACKER || b.context >= b.floor + b.floor / 2)
+        {
             return Some(Pack::DEEP);
         }
         let idle = b.used_at > 0 && now() - b.used_at > cold_after;
@@ -5250,6 +5228,14 @@ impl App {
                             .find(|b| b.native_id == *native)
                             .map_or(0, |b| b.floor)
                     }),
+                    packer: if run.floor.is_some() {
+                        crate::model::PACKER
+                    } else {
+                        th.bindings
+                            .iter()
+                            .find(|b| b.native_id == *native)
+                            .map_or(0, |b| b.packer)
+                    },
                 });
             }
             th.updated = now();
@@ -6448,6 +6434,7 @@ mod palette {
             window: 0,
             used_at: now(),
             floor: 0,
+            packer: 0,
         });
 
         let it = app
@@ -6559,6 +6546,7 @@ mod palette {
             window: 0,
             used_at: now(),
             floor: 0,
+            packer: 0,
         });
         app.overlay = Some(Overlay::Usage);
         for (w, h) in [(150, 44), (100, 34), (84, 24)] {
@@ -6622,6 +6610,7 @@ mod palette {
             window: 0,
             used_at: now(),
             floor: 0,
+            packer: 0,
         });
         let mut seen = 0;
         for w in 1..60 {
@@ -6995,6 +6984,7 @@ mod palette {
             window: 0,
             used_at: now(),
             floor: 0,
+            packer: 0,
         });
         for (model, want) in [
             ("claude-opus-5-5", 1_000_000),
@@ -7266,6 +7256,7 @@ mod palette {
             window,
             used_at: now() - idle,
             floor: 0,
+            packer: 0,
         };
         assert_eq!(
             app.repack_mode(&tid, &b(50_000, 10, 0), Harness::Claude),
@@ -7284,6 +7275,7 @@ mod palette {
         );
         let mut tight = b(230_000, 10, 0);
         tight.floor = 180_000;
+        tight.packer = crate::model::PACKER;
         assert_eq!(
             app.repack_mode(&tid, &tight, Harness::Claude),
             None,

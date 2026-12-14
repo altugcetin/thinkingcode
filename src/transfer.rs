@@ -14,6 +14,8 @@ pub struct Pack {
     pub min_output: usize,
     pub min_input: usize,
     pub keep_recent: usize,
+    pub detail: usize,
+    pub fold: bool,
 }
 
 impl Pack {
@@ -21,22 +23,43 @@ impl Pack {
         min_output: usize::MAX,
         min_input: usize::MAX,
         keep_recent: usize::MAX,
+        detail: usize::MAX,
+        fold: false,
     };
     pub const LIGHT: Pack = Pack {
         min_output: 2048,
         min_input: 4096,
         keep_recent: 20,
+        detail: 60,
+        fold: false,
     };
     pub const DEEP: Pack = Pack {
         min_output: 1024,
         min_input: 2048,
         keep_recent: 10,
+        detail: 30,
+        fold: false,
     };
     pub const MAX: Pack = Pack {
         min_output: 256,
         min_input: 512,
         keep_recent: 10,
+        detail: 20,
+        fold: false,
     };
+    pub const FOLD: Pack = Pack {
+        min_output: 256,
+        min_input: 512,
+        keep_recent: 10,
+        detail: 20,
+        fold: true,
+    };
+    const LADDER: [Pack; 4] = [Pack::LIGHT, Pack::DEEP, Pack::MAX, Pack::FOLD];
+
+    fn stronger(self) -> impl Iterator<Item = Pack> {
+        let start = Pack::LADDER.iter().position(|p| *p == self).unwrap_or(0);
+        Pack::LADDER.into_iter().skip(start)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -57,8 +80,108 @@ struct Packer {
     pack: Pack,
     total: usize,
     index: usize,
+    detailed: bool,
     seen: HashMap<String, String>,
     stats: PackStats,
+}
+
+struct FoldCall {
+    id: String,
+    name: String,
+    input: Value,
+    output: String,
+    error: bool,
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut out: String = line.chars().take(max).collect();
+    if line.chars().count() > max || text.trim().lines().count() > 1 {
+        out.push('…');
+    }
+    out
+}
+
+pub fn stub_compact(kind: &str, about: &str, content: &str) -> String {
+    let id = vault::put_text(content);
+    let size = vault::human_bytes(content.len());
+    let about = one_line(about, 72);
+    if about.is_empty() {
+        format!("[thinkingcode vault id={id} · {kind} · {size}]")
+    } else {
+        format!("[thinkingcode vault id={id} · {kind} · {size} · {about}]")
+    }
+}
+
+fn fold_stub(calls: &[FoldCall]) -> String {
+    let mut text = String::new();
+    let mut names: Vec<(String, usize)> = Vec::new();
+    let mut failed = 0usize;
+    for (i, c) in calls.iter().enumerate() {
+        text.push_str(&format!(
+            "### tool call {} of {} · {} · {}{}\ninput:\n{}\noutput:\n{}\n\n",
+            i + 1,
+            calls.len(),
+            c.name,
+            c.id,
+            if c.error { " · failed" } else { "" },
+            serde_json::to_string_pretty(&c.input).unwrap_or_default(),
+            c.output
+        ));
+        if c.error {
+            failed += 1;
+        }
+        match names.iter_mut().find(|(n, _)| *n == c.name) {
+            Some((_, k)) => *k += 1,
+            None => names.push((c.name.clone(), 1)),
+        }
+    }
+    let id = vault::put_text(&text);
+    let mix = names
+        .iter()
+        .map(|(n, k)| {
+            if *k > 1 {
+                format!("{n} ×{k}")
+            } else {
+                n.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = if calls.len() == 1 {
+        "1 earlier tool call".to_string()
+    } else {
+        format!("{} earlier tool calls", calls.len())
+    };
+    let failed = if failed > 0 {
+        format!(" · {failed} failed")
+    } else {
+        String::new()
+    };
+    format!(
+        "[thinkingcode vault id={id} · {count} folded: {mix}{failed} · {}]",
+        vault::human_bytes(text.len())
+    )
+}
+
+fn tokens_of(v: &Value) -> u64 {
+    match v {
+        Value::String(s) => (s.chars().count() as u64).div_ceil(3),
+        Value::Array(a) => a.iter().map(tokens_of).sum::<u64>() + 1,
+        Value::Object(o) => match o.get("type").and_then(Value::as_str) {
+            Some("image") | Some("input_image") => 1600,
+            _ => o.values().map(tokens_of).sum::<u64>() + 3,
+        },
+        _ => 1,
+    }
+}
+
+pub fn estimate<'a>(values: impl Iterator<Item = &'a Value>) -> u64 {
+    values.map(tokens_of).sum()
 }
 
 fn preview(content: &str) -> String {
@@ -98,6 +221,7 @@ impl Packer {
             pack,
             total,
             index: 0,
+            detailed: true,
             seen: HashMap::new(),
             stats: PackStats::default(),
         }
@@ -105,7 +229,27 @@ impl Packer {
 
     fn advance(&mut self) -> bool {
         self.index += 1;
-        self.total.saturating_sub(self.index) >= self.pack.keep_recent
+        let left = self.total.saturating_sub(self.index);
+        self.detailed = left < self.pack.detail;
+        left >= self.pack.keep_recent
+    }
+
+    fn folds(&self, old: bool) -> bool {
+        old && self.pack.fold
+    }
+
+    fn fold(&mut self, calls: &mut Vec<FoldCall>) -> Option<String> {
+        if calls.is_empty() {
+            return None;
+        }
+        self.stats.archived += calls.len();
+        self.stats.bytes += calls
+            .iter()
+            .map(|c| c.output.len() + c.input.to_string().len())
+            .sum::<usize>();
+        let stub = fold_stub(calls);
+        calls.clear();
+        Some(stub)
     }
 
     fn output(
@@ -120,6 +264,9 @@ impl Packer {
         if old && !error && output.len() > self.pack.min_output {
             self.stats.archived += 1;
             self.stats.bytes += output.len();
+            if !self.detailed {
+                return stub_compact(&format!("{name} output"), "", &output);
+            }
             let about = format!("tool: {name} · {}", tool_summary(name, input));
             return stub("tool output", &about, &output);
         }
@@ -151,14 +298,16 @@ impl Packer {
                 Value::String(text) if text.len() > 512 => {
                     self.stats.archived += 1;
                     self.stats.bytes += text.len();
-                    out.insert(
-                        k.clone(),
-                        Value::String(stub(
+                    let placeholder = if self.detailed {
+                        stub(
                             &format!("tool input field `{k}`"),
                             &format!("tool: {name}"),
                             &text,
-                        )),
-                    );
+                        )
+                    } else {
+                        stub_compact(&format!("{name} {k}"), &text, &text)
+                    };
+                    out.insert(k.clone(), Value::String(placeholder));
                 }
                 other => {
                     out.insert(k, other);
@@ -247,9 +396,18 @@ fn claude_messages(msgs: &[&Message], pack: Pack) -> (Vec<ApiMsg>, PackStats) {
             Role::Assistant => {
                 let model = m.origin.as_ref().map(|o| o.model.clone());
                 let mut produced = false;
+                let mut folding: Vec<FoldCall> = Vec::new();
                 for b in &m.blocks {
                     match b {
                         Block::Text { text } if !text.trim().is_empty() => {
+                            if let Some(stub) = packer.fold(&mut folding) {
+                                push(
+                                    &mut out,
+                                    "assistant",
+                                    json!({"type": "text", "text": stub}),
+                                    model.clone(),
+                                );
+                            }
                             push(
                                 &mut out,
                                 "assistant",
@@ -268,6 +426,24 @@ fn claude_messages(msgs: &[&Message], pack: Pack) -> (Vec<ApiMsg>, PackStats) {
                             n += 1;
                             let tid = safe_id(id, n);
                             let old = packer.advance();
+                            if packer.folds(old) {
+                                folding.push(FoldCall {
+                                    id: tid,
+                                    name: name.clone(),
+                                    input: input.clone(),
+                                    output: output_of(output),
+                                    error: *is_error,
+                                });
+                                continue;
+                            }
+                            if let Some(stub) = packer.fold(&mut folding) {
+                                push(
+                                    &mut out,
+                                    "assistant",
+                                    json!({"type": "text", "text": stub}),
+                                    model.clone(),
+                                );
+                            }
                             let input = if input.is_object() {
                                 input.clone()
                             } else {
@@ -298,6 +474,15 @@ fn claude_messages(msgs: &[&Message], pack: Pack) -> (Vec<ApiMsg>, PackStats) {
                         }
                         _ => {}
                     }
+                }
+                if let Some(stub) = packer.fold(&mut folding) {
+                    push(
+                        &mut out,
+                        "assistant",
+                        json!({"type": "text", "text": stub}),
+                        model.clone(),
+                    );
+                    produced = true;
                 }
                 if !produced {
                     push(
@@ -352,6 +537,43 @@ fn safe_tool(name: &str) -> String {
     }
 }
 
+fn claude_fit(msgs: &[&Message], pack: Pack, target: u64) -> (Vec<ApiMsg>, PackStats, u64) {
+    let measure = |api: &[ApiMsg]| estimate(api.iter().flat_map(|m| m.content.iter()));
+    if pack == Pack::OFF {
+        let (api, stats) = claude_messages(msgs, pack);
+        let tokens = measure(&api);
+        return (api, stats, tokens);
+    }
+    let mut best = None;
+    for p in pack.stronger() {
+        let (api, stats) = claude_messages(msgs, p);
+        let tokens = measure(&api);
+        best = Some((api, stats, tokens));
+        if tokens <= target {
+            break;
+        }
+    }
+    best.expect("the ladder is never empty")
+}
+
+pub fn codex_fit(msgs: &[&Message], pack: Pack, target: u64) -> (Vec<Value>, PackStats, u64) {
+    if pack == Pack::OFF {
+        let (items, stats) = codex_items(msgs, pack);
+        let tokens = estimate(items.iter());
+        return (items, stats, tokens);
+    }
+    let mut best = None;
+    for p in pack.stronger() {
+        let (items, stats) = codex_items(msgs, p);
+        let tokens = estimate(items.iter());
+        best = Some((items, stats, tokens));
+        if tokens <= target {
+            break;
+        }
+    }
+    best.expect("the ladder is never empty")
+}
+
 pub fn encode_cwd(cwd: &Path) -> String {
     cwd.display()
         .to_string()
@@ -372,7 +594,8 @@ pub fn write_claude_session(
     msgs: &[&Message],
     version: &str,
     pack: Pack,
-) -> Result<(String, PackStats)> {
+    target: u64,
+) -> Result<(String, PackStats, u64)> {
     let session = new_id();
     let path = claude_session_path(home, cwd, &session);
     if let Some(parent) = path.parent() {
@@ -382,7 +605,7 @@ pub fn write_claude_session(
     let mut parent: Option<String> = None;
     let mut lines = String::new();
     let base = chrono::Utc::now() - chrono::Duration::seconds(5);
-    let (api, stats) = claude_messages(msgs, pack);
+    let (api, stats, tokens) = claude_fit(msgs, pack, target);
     for (i, m) in api.into_iter().enumerate() {
         let uuid = new_id();
         let ts = (base + chrono::Duration::milliseconds(i as i64))
@@ -429,7 +652,7 @@ pub fn write_claude_session(
         parent = Some(uuid);
     }
     fs::write(&path, lines)?;
-    Ok((session, stats))
+    Ok((session, stats, tokens))
 }
 
 pub fn ensure_claude_session(
@@ -470,9 +693,13 @@ pub fn codex_items(msgs: &[&Message], pack: Pack) -> (Vec<Value>, PackStats) {
                 }
             }
             Role::Assistant => {
+                let mut folding: Vec<FoldCall> = Vec::new();
                 for b in &m.blocks {
                     match b {
                         Block::Text { text } if !text.trim().is_empty() => {
+                            if let Some(stub) = packer.fold(&mut folding) {
+                                items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": stub}]}));
+                            }
                             items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}));
                         }
                         Block::Tool {
@@ -485,6 +712,19 @@ pub fn codex_items(msgs: &[&Message], pack: Pack) -> (Vec<Value>, PackStats) {
                             n += 1;
                             let call_id = safe_id(id, n);
                             let old = packer.advance();
+                            if packer.folds(old) {
+                                folding.push(FoldCall {
+                                    id: call_id,
+                                    name: name.clone(),
+                                    input: input.clone(),
+                                    output: output_of(output),
+                                    error: *is_error,
+                                });
+                                continue;
+                            }
+                            if let Some(stub) = packer.fold(&mut folding) {
+                                items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": stub}]}));
+                            }
                             let input = &packer.input(name, input.clone(), old);
                             let result = packer.output(
                                 &call_id,
@@ -509,6 +749,9 @@ pub fn codex_items(msgs: &[&Message], pack: Pack) -> (Vec<Value>, PackStats) {
                         }
                         _ => {}
                     }
+                }
+                if let Some(stub) = packer.fold(&mut folding) {
+                    items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": stub}]}));
                 }
             }
             Role::Notice => {}
@@ -636,9 +879,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("thinkingcode-t-{}", new_id()));
         let msgs = sample();
         let refs = conversational(&msgs, 2);
-        let sid = write_claude_session(&dir, Path::new("/tmp/x y"), &refs, "2.1.0", Pack::OFF)
-            .unwrap()
-            .0;
+        let sid = write_claude_session(
+            &dir,
+            Path::new("/tmp/x y"),
+            &refs,
+            "2.1.0",
+            Pack::OFF,
+            u64::MAX,
+        )
+        .unwrap()
+        .0;
         let path = claude_session_path(&dir, Path::new("/tmp/x y"), &sid);
         assert!(path.to_string_lossy().contains("-tmp-x-y"));
         let lines: Vec<Value> = fs::read_to_string(&path)
@@ -734,5 +984,112 @@ mod tests {
         let (plain, none) = codex_items(&refs, Pack::OFF);
         assert_eq!(plain[4]["output"].as_str().unwrap(), big);
         assert!(!none.saved());
+    }
+
+    #[test]
+    fn old_tool_calls_fold_losslessly_and_reach_the_target() {
+        let dir = std::env::temp_dir().join(format!("tc-fold-{}", new_id()));
+        crate::vault::init(dir.join("vault"));
+        let mut msgs = vec![Message::user("start".into())];
+        for turn in 0..20 {
+            let mut blocks = vec![Block::Text {
+                text: format!("step {turn}"),
+            }];
+            for c in 0..6 {
+                blocks.push(Block::Tool {
+                    id: format!("toolu_{turn}_{c}"),
+                    name: if c % 2 == 0 { "Bash".into() } else { "Read".into() },
+                    input: json!({"command": format!("echo {turn} {c} && cat big-file-{turn}-{c}.txt")}),
+                    output: Some(format!("line {turn} {c}\n").repeat(300)),
+                    is_error: c == 5,
+                });
+            }
+            msgs.push(assistant(blocks));
+            msgs.push(Message::user(format!("next {turn}")));
+        }
+        let refs: Vec<&Message> = msgs.iter().collect();
+        let size = |p: Pack| {
+            let (api, _) = claude_messages(&refs, p);
+            estimate(api.iter().flat_map(|m| m.content.iter()))
+        };
+        let (light, deep, max, fold) = (
+            size(Pack::LIGHT),
+            size(Pack::DEEP),
+            size(Pack::MAX),
+            size(Pack::FOLD),
+        );
+        assert!(
+            light > deep && deep >= max && max > fold,
+            "{light} {deep} {max} {fold}"
+        );
+        let (api, stats) = claude_messages(&refs, Pack::FOLD);
+        let mut uses = Vec::new();
+        let mut results = Vec::new();
+        let mut folds = Vec::new();
+        for m in &api {
+            for b in &m.content {
+                match b["type"].as_str() {
+                    Some("tool_use") => uses.push(b["id"].as_str().unwrap().to_string()),
+                    Some("tool_result") => {
+                        results.push(b["tool_use_id"].as_str().unwrap().to_string())
+                    }
+                    Some("text") if b["text"].as_str().unwrap().contains("folded:") => {
+                        folds.push(b["text"].as_str().unwrap().to_string())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(uses, results, "every kept call still has its result");
+        assert_eq!(uses.len(), 10, "the last 10 calls stay as real calls");
+        assert!(stats.archived >= 110);
+        let first = &folds[0];
+        assert!(
+            first.contains("6 earlier tool calls folded: Bash ×3, Read ×3 · 1 failed"),
+            "{first}"
+        );
+        let id = first
+            .split("id=")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap();
+        match crate::vault::get(id) {
+            Some(crate::vault::Item::Text(t)) => {
+                assert!(t.contains("toolu_0_0") && t.contains(&"line 0 0\n".repeat(300)));
+                assert!(t.contains("cat big-file-0-5.txt"));
+            }
+            _ => panic!("fold not in the vault"),
+        }
+        let (_, _, tokens) = claude_fit(&refs, Pack::LIGHT, fold + 10);
+        assert!(tokens <= fold + 10, "the ladder climbs until the chat fits");
+        let (_, _, again) = claude_fit(&refs, Pack::LIGHT, fold + 10);
+        assert_eq!(tokens, again);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_thread_fit() {
+        let path = std::env::var("TC_THREAD").unwrap();
+        let th: crate::model::Thread =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let refs = conversational(&th.messages, usize::MAX);
+        for (name, p) in [
+            ("light", Pack::LIGHT),
+            ("deep", Pack::DEEP),
+            ("max", Pack::MAX),
+            ("fold", Pack::FOLD),
+        ] {
+            let (api, st) = claude_messages(&refs, p);
+            println!(
+                "{name:6} ~{} tokens · {} archived",
+                estimate(api.iter().flat_map(|m| m.content.iter())),
+                st.archived
+            );
+        }
+        let (_, _, t) = claude_fit(&refs, Pack::DEEP, 100_000);
+        println!("fit   ~{t} tokens");
     }
 }

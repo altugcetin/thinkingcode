@@ -195,7 +195,11 @@ pub struct Binding {
     pub used_at: i64,
     #[serde(default)]
     pub floor: u64,
+    #[serde(default)]
+    pub packer: u32,
 }
+
+pub const PACKER: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
