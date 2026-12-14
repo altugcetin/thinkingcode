@@ -134,6 +134,22 @@ pub struct Message {
     pub ts: i64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub steered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter: Option<Meter>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Meter {
+    #[serde(default)]
+    pub requests: u32,
+    #[serde(default)]
+    pub spend: Spend,
+    #[serde(default)]
+    pub secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -143,6 +159,7 @@ fn is_false(b: &bool) -> bool {
 impl Message {
     pub fn user(text: String) -> Message {
         Message {
+            meter: None,
             id: new_id(),
             role: Role::User,
             blocks: vec![Block::Text { text }],
@@ -154,6 +171,7 @@ impl Message {
 
     pub fn notice(text: String) -> Message {
         Message {
+            meter: None,
             id: new_id(),
             role: Role::Notice,
             blocks: vec![Block::Text { text }],

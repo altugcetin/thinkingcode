@@ -767,6 +767,7 @@ mod tests {
 
     fn assistant(blocks: Vec<Block>) -> Message {
         Message {
+            meter: None,
             id: new_id(),
             role: Role::Assistant,
             blocks,

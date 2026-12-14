@@ -206,6 +206,54 @@ pub struct Run {
     pub label: String,
     pub context: u64,
     pub window: u64,
+    pub tally: Tally,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Tally {
+    pub requests: u32,
+    pub live: crate::model::Spend,
+    pub model: String,
+    pub req_out: u64,
+    pub est: u64,
+    pub billed: crate::model::Spend,
+    pub billed_n: u32,
+    pub limit_from: Option<f64>,
+}
+
+impl Tally {
+    pub fn view(&self, harness: Harness, model: &str) -> (u32, crate::model::Spend) {
+        let draft = self.est / 4;
+        if harness == Harness::Codex {
+            let mut s = self.billed.clone();
+            if draft > 0 {
+                s.add(&crate::pricing::codex_spend(model, 0, 0, draft, 0));
+            }
+            return (self.billed_n + u32::from(draft > 0), s);
+        }
+        if self.billed.tokens() > 0 {
+            return (self.requests.max(1), self.billed.clone());
+        }
+        let mut s = self.live.clone();
+        if draft > 0 {
+            s.add(&crate::pricing::claude_spend(
+                &self.model,
+                &serde_json::json!({ "output_tokens": draft }),
+            ));
+        }
+        (self.requests, s)
+    }
+
+    fn meter(&self, harness: Harness, model: &str, secs: u64) -> Option<crate::model::Meter> {
+        let (requests, spend) = self.view(harness, model);
+        (spend.tokens() > 0).then_some(crate::model::Meter {
+            requests,
+            spend,
+            secs,
+            limit_from: self.limit_from,
+            limit: None,
+        })
+    }
 }
 
 impl Run {
@@ -438,6 +486,7 @@ pub struct App {
     pub started: Instant,
     last_tick: Instant,
     last_usage: Instant,
+    limit_wait: Vec<(String, String, String, Instant)>,
     last_flush: Instant,
     ctrl_c: Option<Instant>,
     generation: u64,
@@ -783,6 +832,7 @@ impl App {
             started: Instant::now(),
             last_tick: Instant::now(),
             last_usage: Instant::now(),
+            limit_wait: Vec::new(),
             last_flush: Instant::now(),
             ctrl_c: None,
             generation: 0,
@@ -1212,6 +1262,82 @@ impl App {
                     }
                 }
             });
+        }
+    }
+
+    fn fetch_usage(&self, account: &str) {
+        let Some(a) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account && a.logged_in)
+        else {
+            return;
+        };
+        let bus = self.bus.clone();
+        let id = a.id.clone();
+        match a.harness {
+            Harness::Claude => {
+                let home = a.home.clone();
+                let default_home = a.default_home;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    if let Some(usage) = accounts::fetch_claude_usage(home, default_home).await {
+                        let _ = bus.send(AppMsg::Usage { account: id, usage });
+                    }
+                });
+            }
+            Harness::Codex => {
+                let hub = self.codex.clone();
+                tokio::spawn(async move {
+                    if let Some(c) = hub.existing(&id).await {
+                        c.refresh_meta(false).await;
+                    }
+                });
+            }
+        }
+    }
+
+    fn settle_limits(&mut self, account: &str) {
+        self.limit_wait
+            .retain(|w| w.3.elapsed() < Duration::from_secs(300));
+        let Some(now5) = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .and_then(|a| a.usage.five_now())
+        else {
+            return;
+        };
+        let mut touched = Vec::new();
+        for (tid, mid, acct, _) in &self.limit_wait {
+            if acct != account {
+                continue;
+            }
+            let Some(m) = self
+                .store
+                .threads
+                .get_mut(tid)
+                .and_then(|th| th.messages.iter_mut().find(|m| m.id == *mid))
+            else {
+                continue;
+            };
+            let Some(meter) = m.meter.as_mut() else {
+                continue;
+            };
+            let Some(from) = meter.limit_from else {
+                continue;
+            };
+            let delta = now5 - from;
+            if delta >= 0.0 && meter.limit != Some(delta) {
+                meter.limit = Some(delta);
+                self.cache.remove(mid);
+                touched.push(tid.clone());
+            }
+        }
+        touched.dedup();
+        for tid in touched {
+            self.store.save_thread(&tid);
+            self.chat_pending = true;
         }
     }
 
@@ -1734,6 +1860,7 @@ impl App {
                     a.usage.merge(usage);
                     a.sync_bars();
                 }
+                self.settle_limits(&account);
             }
             AppMsg::AccountMeta {
                 account,
@@ -4354,6 +4481,7 @@ impl App {
             label: self.model_label(target.harness, &target.model),
             context: 0,
             window: 0,
+            tally: Tally::default(),
         };
         let mut packed: Option<(transfer::PackStats, u64, bool, u64)> = None;
         self.repack_next.remove(tid);
@@ -4748,6 +4876,15 @@ impl App {
             if let Some(th) = self.store.threads.get_mut(tid) {
                 th.stats.add(model, spend);
             }
+            if let Some(run) = self.runs.get_mut(tid)
+                && (run.generation == 0 || generation == run.generation)
+            {
+                run.tally.billed.add(spend);
+                run.tally.billed_n += 1;
+                if run.harness == Harness::Codex {
+                    run.tally.est = 0;
+                }
+            }
             if !self.runs.contains_key(tid) {
                 self.store.save_thread(tid);
             }
@@ -4851,11 +4988,35 @@ impl App {
                 let _ = item;
             }
             HarnessEvent::TextDelta { item, text } => {
+                run.tally.est += text.chars().count() as u64;
                 append_partial(run, PartialKind::Text, item, &text)
             }
             HarnessEvent::ThinkingDelta { item, text } => {
+                run.tally.est += text.chars().count() as u64;
                 append_partial(run, PartialKind::Thinking, item, &text)
             }
+            HarnessEvent::Request { model, usage } => {
+                let t = &mut run.tally;
+                let spend = crate::pricing::claude_spend(&model, &usage);
+                t.requests += 1;
+                t.model = model;
+                t.req_out = spend.output;
+                t.est = 0;
+                t.live.add(&spend);
+            }
+            HarnessEvent::Produced { tokens } => {
+                let t = &mut run.tally;
+                let extra = tokens.saturating_sub(t.req_out);
+                if extra > 0 {
+                    t.live.add(&crate::pricing::claude_spend(
+                        &t.model,
+                        &serde_json::json!({ "output_tokens": extra }),
+                    ));
+                }
+                t.req_out = t.req_out.max(tokens);
+                t.est = 0;
+            }
+            HarnessEvent::Drafting { chars } => run.tally.est += chars as u64,
             HarnessEvent::Commit { item, block } => {
                 let partial = run.partial.take();
                 let block = match block {
@@ -4986,6 +5147,7 @@ impl App {
                     a.usage.merge(u);
                     a.sync_bars();
                 }
+                self.settle_limits(&account);
             }
             HarnessEvent::Spend { .. }
             | HarnessEvent::Background(_)
@@ -5036,6 +5198,7 @@ impl App {
             label: self.model_label(Harness::Claude, &key.model),
             context: 0,
             window: 0,
+            tally: Tally::default(),
         };
         self.claude_idle.remove(tid);
         self.runs.insert(tid.to_string(), run);
@@ -5187,6 +5350,7 @@ impl App {
                 label: Some(run.label.clone()),
             };
             let reply = |blocks: Vec<Block>| Message {
+                meter: None,
                 id: new_id(),
                 role: Role::Assistant,
                 blocks,
@@ -5209,6 +5373,24 @@ impl App {
             }
             if !rest.is_empty() {
                 th.messages.push(reply(rest));
+            }
+            if let Some(meter) =
+                run.tally
+                    .meter(run.harness, &run.model, run.started.elapsed().as_secs())
+                && let Some(last) = th
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .take_while(|m| m.role != Role::User || m.steered)
+                    .find(|m| m.role == Role::Assistant)
+            {
+                last.meter = Some(meter);
+                self.limit_wait.push((
+                    tid.to_string(),
+                    last.id.clone(),
+                    run.account.clone(),
+                    Instant::now(),
+                ));
             }
             if let Some(native) = &run.native
                 && (has_output || interrupted || error.is_none())
@@ -5241,6 +5423,8 @@ impl App {
             th.updated = now();
         }
         self.git_next = Instant::now();
+        self.settle_limits(&run.account);
+        self.fetch_usage(&run.account);
         if interrupted {
             self.notice(tid, "■ stopped".into(), false);
         } else if let Some(e) = error {
@@ -5689,6 +5873,7 @@ mod live {
                 "build.log dosyasını ve adımları incele".into(),
             ));
             th.messages.push(Message {
+                meter: None,
                 id: new_id(),
                 role: Role::Assistant,
                 blocks,
@@ -6152,6 +6337,7 @@ mod live {
                 "login sayfasındaki hatayı bul ve düzelt".into(),
             ));
             th.messages.push(Message {
+                meter: None,
                 id: new_id(),
                 role: Role::Assistant,
                 blocks: vec![
@@ -6210,6 +6396,7 @@ mod live {
                 label: "GPT-6.3 Astra".into(),
                 context: 0,
                 window: 0,
+                tally: Tally::default(),
             },
         );
         app.set_accent(Harness::Codex);
@@ -6800,6 +6987,7 @@ mod palette {
                 label: "Opus 5.5".into(),
                 context: 0,
                 window: 0,
+                tally: Tally::default(),
             },
         );
     }
@@ -7078,6 +7266,7 @@ mod palette {
         let th = app.store.threads.get_mut(&tid).unwrap();
         th.messages.push(Message::user("question goes here".into()));
         th.messages.push(Message {
+            meter: None,
             id: new_id(),
             role: Role::Assistant,
             blocks: vec![Block::Text { text: text.into() }],

@@ -79,6 +79,16 @@ pub enum HarnessEvent {
         tokens: u64,
         window: Option<u64>,
     },
+    Request {
+        model: String,
+        usage: Value,
+    },
+    Produced {
+        tokens: u64,
+    },
+    Drafting {
+        chars: usize,
+    },
     Spend {
         model: String,
         spend: crate::model::Spend,

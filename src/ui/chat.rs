@@ -79,9 +79,113 @@ pub fn message_lines(m: &Message, width: usize, show_tools: bool) -> Vec<Line<'s
                 None,
                 0.0,
             );
+            if let Some(meter) = &m.meter {
+                out.push(meter_line(meter, width));
+            }
             out
         }
     }
+}
+
+pub fn clock(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, secs / 60 % 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn meter_segments(
+    requests: u32,
+    spend: &crate::model::Spend,
+    ctx: u64,
+    limit: Option<f64>,
+) -> Vec<Vec<Span<'static>>> {
+    use crate::model::{fmt_cost, fmt_tokens};
+    let num = |s: String| Span::styled(s, theme::fg(theme::DIM));
+    let label = |s: &str| Span::styled(s.to_string(), theme::fg(theme::FAINT));
+    let mut segs = Vec::new();
+    if ctx > 0 {
+        segs.push(vec![label("ctx "), num(fmt_tokens(ctx))]);
+    }
+    let input = spend.input + spend.cache_read + spend.cache_write;
+    if input > 0 {
+        let mut seg = vec![label("in "), num(fmt_tokens(input))];
+        if spend.cache_read > 0 {
+            let pct = spend.cache_read as f64 * 100.0 / input as f64;
+            seg.push(label(&format!(" {pct:.0}% cached")));
+        }
+        segs.push(seg);
+    }
+    segs.push(vec![label("out "), num(fmt_tokens(spend.output))]);
+    if requests > 0 {
+        let word = if requests == 1 { " req" } else { " reqs" };
+        segs.push(vec![num(requests.to_string()), label(word)]);
+    }
+    if spend.priced {
+        segs.push(vec![Span::styled(
+            format!("≈{}", fmt_cost(spend.cost)),
+            theme::fg(theme::DIM),
+        )]);
+    }
+    if let Some(l) = limit {
+        let color = if l >= 5.0 {
+            theme::ERR
+        } else if l >= 2.0 {
+            theme::WARN
+        } else {
+            theme::DIM
+        };
+        let shown = if l > 0.0 && l < 1.0 {
+            "<1".to_string()
+        } else {
+            format!("{l:.0}")
+        };
+        segs.push(vec![
+            label("5h "),
+            Span::styled(format!("+{shown}%"), theme::fg(color)),
+        ]);
+    }
+    segs
+}
+
+fn fit_segments(
+    mut head: Vec<Span<'static>>,
+    segs: Vec<Vec<Span<'static>>>,
+    tail: Vec<Span<'static>>,
+    width: usize,
+) -> Line<'static> {
+    let w = |spans: &[Span<'static>]| spans.iter().map(|s| s.content.width()).sum::<usize>();
+    let sep = 3;
+    let mut keep = segs.len();
+    loop {
+        let total = w(&head) + w(&tail) + segs[..keep].iter().map(|s| w(s) + sep).sum::<usize>();
+        if total <= width || keep == 0 {
+            break;
+        }
+        keep -= 1;
+    }
+    for seg in segs.into_iter().take(keep) {
+        head.push(Span::styled(" · ", theme::fg(theme::FAINT)));
+        head.extend(seg);
+    }
+    head.extend(tail);
+    Line::from(head)
+}
+
+pub fn meter_line(meter: &crate::model::Meter, width: usize) -> Line<'static> {
+    let head = vec![Span::styled(
+        format!("   ◷ {}", clock(meter.secs)),
+        theme::fg(theme::FAINT),
+    )];
+    fit_segments(
+        head,
+        meter_segments(meter.requests, &meter.spend, 0, meter.limit),
+        Vec::new(),
+        width,
+    )
 }
 
 fn tag_line(text: &str) -> Line<'static> {
@@ -468,12 +572,7 @@ pub fn live_lines(
         out.push(tag_line("↳ sent during the turn"));
     }
     out.push(Line::default());
-    let secs = run.started.elapsed().as_secs();
-    let elapsed = if secs >= 60 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    };
+    let elapsed = clock(run.started.elapsed().as_secs());
     let label = if run.interrupted.is_some() {
         "stopping".to_string()
     } else if waiting {
@@ -497,13 +596,21 @@ pub fn live_lines(
         format!("  {elapsed}"),
         theme::fg(theme::FAINT),
     ));
-    if !run.queue.is_empty() {
-        status.push(Span::styled(
+    let tail = if run.queue.is_empty() {
+        Vec::new()
+    } else {
+        vec![Span::styled(
             format!(" · {} queued", run.queue.len()),
             theme::fg(theme::FAINT),
-        ));
-    }
-    out.push(Line::from(status));
+        )]
+    };
+    let (requests, spend) = run.tally.view(run.harness, &run.model);
+    out.push(fit_segments(
+        status,
+        meter_segments(requests, &spend, run.context, None),
+        tail,
+        width,
+    ));
     for text in &run.queue {
         out.extend(queued_lines(text, width));
     }

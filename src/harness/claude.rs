@@ -388,21 +388,41 @@ fn translate(v: &Value, st: &mut ParseState) -> Vec<HarnessEvent> {
         "system" if !nested && s("/subtype").as_deref() == Some("compact_boundary") => {
             out.push(HarnessEvent::Compacted);
         }
-        "stream_event" if !nested => {
-            if s("/event/type").as_deref() == Some("content_block_delta") {
-                match s("/event/delta/type").as_deref() {
-                    Some("text_delta") => out.push(HarnessEvent::TextDelta {
-                        item: None,
-                        text: s("/event/delta/text").unwrap_or_default(),
-                    }),
-                    Some("thinking_delta") => out.push(HarnessEvent::ThinkingDelta {
-                        item: None,
-                        text: s("/event/delta/thinking").unwrap_or_default(),
-                    }),
-                    _ => {}
+        "stream_event" if !nested => match s("/event/type").as_deref() {
+            Some("content_block_delta") => match s("/event/delta/type").as_deref() {
+                Some("text_delta") => out.push(HarnessEvent::TextDelta {
+                    item: None,
+                    text: s("/event/delta/text").unwrap_or_default(),
+                }),
+                Some("thinking_delta") => out.push(HarnessEvent::ThinkingDelta {
+                    item: None,
+                    text: s("/event/delta/thinking").unwrap_or_default(),
+                }),
+                Some("input_json_delta") => out.push(HarnessEvent::Drafting {
+                    chars: s("/event/delta/partial_json")
+                        .map(|j| j.chars().count())
+                        .unwrap_or(0),
+                }),
+                _ => {}
+            },
+            Some("message_start") => {
+                if let Some(u) = v.pointer("/event/message/usage") {
+                    out.push(HarnessEvent::Request {
+                        model: s("/event/message/model").unwrap_or_default(),
+                        usage: u.clone(),
+                    });
                 }
             }
-        }
+            Some("message_delta") => {
+                if let Some(n) = v
+                    .pointer("/event/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    out.push(HarnessEvent::Produced { tokens: n });
+                }
+            }
+            _ => {}
+        },
         "assistant"
             if !nested
                 && s("/message/model").as_deref() != Some("<synthetic>")

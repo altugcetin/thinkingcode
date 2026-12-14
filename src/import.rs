@@ -379,6 +379,7 @@ pub fn parse_claude(
                 let open = messages.last().is_some_and(|m| m.role == Role::Assistant);
                 if !open {
                     messages.push(Message {
+                        meter: None,
                         id: new_id(),
                         role: Role::Assistant,
                         blocks: Vec::new(),
@@ -759,6 +760,7 @@ pub fn codex_messages(items: &[Value], model: &str, account: &str) -> Vec<Messag
                 }
                 if !messages.last().is_some_and(|m| m.role == Role::Assistant) {
                     messages.push(Message {
+                        meter: None,
                         id: new_id(),
                         role: Role::Assistant,
                         blocks: Vec::new(),
