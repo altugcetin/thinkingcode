@@ -71,11 +71,13 @@ pub fn parse_release(v: &Value, asset: &str) -> Option<Release> {
     })
 }
 
+fn clean(raw: String) -> Option<String> {
+    let s = raw.trim();
+    let safe = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\\');
+    (!s.is_empty() && s.chars().all(safe)).then(|| s.to_string())
+}
+
 fn token() -> Option<String> {
-    let clean = |s: String| {
-        let s = s.trim().to_string();
-        (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(s)
-    };
     ["GH_TOKEN", "GITHUB_TOKEN"]
         .iter()
         .find_map(|k| std::env::var(k).ok().and_then(clean))
@@ -119,7 +121,7 @@ fn request(url: &str, accept: &str, token: Option<&str>, limit: u32) -> Result<V
     let out = child.wait_with_output()?;
     match out.status.code() {
         Some(0) => {}
-        Some(22) => bail!("no release found, or no access to the repository"),
+        Some(22 | 56) => bail!("no release found, or no access to the repository"),
         _ => bail!("GitHub could not be reached"),
     }
     Ok(out.stdout)
@@ -307,6 +309,16 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert!(request("https://example.com/x", "a", None, 1).is_err());
+    }
+
+    #[test]
+    fn tokens_of_every_format_pass_but_quotes_do_not() {
+        for ok in ["gho_abc123", "ghs_a1.eyJ-b_c.d-e=\n"] {
+            assert_eq!(clean(ok.into()).as_deref(), Some(ok.trim()));
+        }
+        for bad in ["", " ", "a\"b", "a\\b", "a\nheader = x"] {
+            assert_eq!(clean(bad.into()), None);
+        }
     }
 
     #[test]
