@@ -1067,7 +1067,9 @@ impl App {
                         target: Target {
                             harness: imp.harness,
                             model,
-                            effort: None,
+                            effort: Some(&self.store.state.settings.default_target)
+                                .filter(|d| d.harness == imp.harness)
+                                .and_then(|d| d.effort.clone()),
                             account: AUTO.into(),
                             program: None,
                         },
@@ -2996,8 +2998,10 @@ impl App {
                     };
                     if let Some(th) = self.store.threads.get_mut(&tid) {
                         th.target.effort = value.clone();
+                        self.store.state.settings.default_target = th.target.clone();
                     }
                     self.store.save_thread(&tid);
+                    self.store.save_state();
                     self.toast(
                         format!("Effort: {}", value.unwrap_or_else(|| "default".into())),
                         false,
@@ -4057,14 +4061,11 @@ impl App {
             it.efforts.clone()
         });
         let cur = self.target();
-        let sel = if cur.harness == it.harness && cur.model == it.model {
-            cur.effort
-                .as_ref()
-                .and_then(|e| options.iter().position(|o| o == e))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let sel = cur
+            .effort
+            .as_ref()
+            .and_then(|e| options.iter().position(|o| o == e))
+            .unwrap_or(0);
         self.overlay = Some(Overlay::Effort {
             harness: it.harness,
             model: it.model.clone(),
@@ -4119,12 +4120,19 @@ impl App {
         th.target.harness = h;
         th.target.model = model.clone();
         if changed_harness {
-            th.target.effort = None;
             th.target.program = None;
             if th.target.account != AUTO {
                 th.target.account = AUTO.into();
             }
         }
+        let (effort, h, m) = (
+            th.target.effort.clone(),
+            th.target.harness,
+            th.target.model.clone(),
+        );
+        let keep = effort.filter(|e| self.model_efforts(h, &m).contains(e));
+        let th = self.store.threads.get_mut(&tid).unwrap();
+        th.target.effort = keep;
         self.store.state.settings.default_target = th.target.clone();
         self.store.save_thread(&tid);
         self.store.save_state();
@@ -4483,6 +4491,11 @@ impl App {
             window: 0,
             tally: Tally::default(),
         };
+        run.tally.limit_from = self
+            .accounts
+            .iter()
+            .find(|a| a.id == run.account)
+            .and_then(|a| a.usage.five_now());
         let mut packed: Option<(transfer::PackStats, u64, bool, u64)> = None;
         self.repack_next.remove(tid);
         let transferred = match target.harness {
