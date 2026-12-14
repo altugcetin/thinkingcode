@@ -534,6 +534,7 @@ mod tests {
                 label: None,
             }),
             ts: 0,
+            steered: false,
         }
     }
 

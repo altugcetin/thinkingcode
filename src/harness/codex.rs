@@ -180,6 +180,19 @@ impl CodexClient {
         self.respond(rpc_id, json!({"decision": d}));
     }
 
+    pub async fn steer(&self, thread: &str, prompt: &str) -> Result<()> {
+        let entry = self.turns.lock().ok().and_then(|t| t.get(thread).cloned());
+        let Some((tid, turn)) = entry else {
+            anyhow::bail!("no active turn");
+        };
+        self.request(
+            "turn/steer",
+            json!({"threadId": tid, "expectedTurnId": turn, "input": crate::attach::codex_input(prompt)}),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn interrupt(&self, thread: &str) {
         let entry = self.turns.lock().ok().and_then(|t| t.get(thread).cloned());
         if let Some((tid, turn)) = entry {

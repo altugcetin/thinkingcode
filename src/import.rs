@@ -389,6 +389,7 @@ pub fn parse_claude(
                             label: None,
                         }),
                         ts: at,
+                        steered: false,
                     });
                 }
                 if let Some(m) = messages.last_mut() {
@@ -768,6 +769,7 @@ pub fn codex_messages(items: &[Value], model: &str, account: &str) -> Vec<Messag
                             label: None,
                         }),
                         ts: 0,
+                        steered: false,
                     });
                 }
                 if let Some(m) = messages.last_mut() {

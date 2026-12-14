@@ -368,6 +368,13 @@ pub fn shared_claude_projects(base: &Path) -> Option<PathBuf> {
     None
 }
 
+pub fn usable(a: &Account, threshold: f64) -> bool {
+    a.logged_in
+        && !a.usage.blocked()
+        && a.usage.five_now().unwrap_or(0.0) < threshold
+        && a.usage.week_now().unwrap_or(0.0) < 100.0
+}
+
 pub fn pick(
     accounts: &[Account],
     harness: Harness,

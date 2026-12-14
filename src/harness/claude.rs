@@ -361,6 +361,30 @@ fn translate(v: &Value, st: &mut ParseState) -> Vec<HarnessEvent> {
                 });
             }
         }
+        "system" if !nested && s("/subtype").as_deref() == Some("background_tasks_changed") => {
+            let tasks = v
+                .get("tasks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    let f = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    crate::bus::BgTask {
+                        id: f("task_id"),
+                        kind: f("task_type"),
+                        description: f("description"),
+                        started: t.get("start_time").and_then(Value::as_i64).unwrap_or(0) / 1000,
+                    }
+                })
+                .collect();
+            out.push(HarnessEvent::Background(tasks));
+        }
+        "system" if !nested && s("/subtype").as_deref() == Some("task_notification") => {
+            out.push(HarnessEvent::TaskDone {
+                id: s("/task_id").unwrap_or_default(),
+                status: s("/status").unwrap_or_default(),
+            });
+        }
         "system" if !nested && s("/subtype").as_deref() == Some("compact_boundary") => {
             out.push(HarnessEvent::Compacted);
         }

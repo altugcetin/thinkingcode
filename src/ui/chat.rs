@@ -50,6 +50,11 @@ fn header(harness: Harness, model: &str, account: &str) -> Line<'static> {
 
 pub fn message_lines(m: &Message, width: usize, show_tools: bool) -> Vec<Line<'static>> {
     match m.role {
+        Role::User if m.steered => {
+            let mut out = user_lines(&crate::attach::display(&m.text()), width);
+            out.push(tag_line("↳ sent during the turn"));
+            out
+        }
         Role::User => user_lines(&crate::attach::display(&m.text()), width),
         Role::Notice => notice_lines(&m.text(), width),
         Role::Assistant => {
@@ -79,14 +84,35 @@ pub fn message_lines(m: &Message, width: usize, show_tools: bool) -> Vec<Line<'s
     }
 }
 
+fn tag_line(text: &str) -> Line<'static> {
+    Line::from(Span::styled(format!("   {text}"), theme::fg(theme::FAINT)))
+}
+
+pub fn queued_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut out = styled_user(
+        &crate::attach::display(text),
+        width,
+        theme::DIM,
+        theme::FAINT,
+    );
+    out.push(tag_line(
+        "◷ queued · sends when this turn ends · ctrl+s sends now · ↑ edits",
+    ));
+    out
+}
+
 fn user_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    styled_user(text, width, theme::FG, theme::USER)
+}
+
+fn styled_user(text: &str, width: usize, fg: theme::Rgb, mark: theme::Rgb) -> Vec<Line<'static>> {
     let bg = theme::SURFACE;
-    let body = theme::fgb(theme::FG, bg);
+    let body = theme::fgb(fg, bg);
     let mut out = vec![Line::default()];
     let w = width.saturating_sub(1).max(8);
     for para in text.split('\n') {
-        let bar = vec![Span::styled("┃  ", theme::fgb(theme::USER, bg))];
-        let chip = theme::bold(theme::USER).bg(theme::c(bg));
+        let bar = vec![Span::styled("┃  ", theme::fgb(mark, bg))];
+        let chip = theme::bold(mark).bg(theme::c(bg));
         let spans = crate::attach::chips(para)
             .into_iter()
             .map(|(t, on)| Span::styled(t, if on { chip } else { body }))
@@ -387,9 +413,31 @@ pub fn live_lines(
         Line::default(),
         header(run.harness, &run.label, &run.account),
     ];
+    let mut start = 0;
+    let mut later = Vec::new();
+    for (at, text) in &run.steered {
+        if *at > run.blocks.len() {
+            later.push(text);
+            continue;
+        }
+        blocks_lines(
+            &mut out,
+            &run.blocks[start..*at],
+            width,
+            show_tools,
+            accent,
+            Some(run),
+            t,
+        );
+        start = *at;
+        out.extend(user_lines(&crate::attach::display(text), width));
+        out.push(tag_line("↳ sent during the turn"));
+        out.push(Line::default());
+        out.push(header(run.harness, &run.label, &run.account));
+    }
     blocks_lines(
         &mut out,
-        &run.blocks,
+        &run.blocks[start..],
         width,
         show_tools,
         accent,
@@ -414,6 +462,10 @@ pub fn live_lines(
             }
             PartialKind::Thinking => out.extend(thinking_lines(&shown, width, show_tools)),
         }
+    }
+    for text in later {
+        out.extend(user_lines(&crate::attach::display(text), width));
+        out.push(tag_line("↳ sent during the turn"));
     }
     out.push(Line::default());
     let secs = run.started.elapsed().as_secs();
@@ -452,6 +504,9 @@ pub fn live_lines(
         ));
     }
     out.push(Line::from(status));
+    for text in &run.queue {
+        out.extend(queued_lines(text, width));
+    }
     out
 }
 

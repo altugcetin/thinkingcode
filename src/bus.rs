@@ -27,8 +27,21 @@ pub enum Decision {
     Deny,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BgTask {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
+    pub started: i64,
+}
+
 #[derive(Clone, Debug)]
 pub enum HarnessEvent {
+    Background(Vec<BgTask>),
+    TaskDone {
+        id: String,
+        status: String,
+    },
     Session {
         native_id: String,
         model: Option<String>,
@@ -126,6 +139,10 @@ pub enum AppMsg {
     },
     CopyFailed(String),
     Git(Vec<(String, Option<crate::git::Info>)>),
+    SteerFailed {
+        thread: String,
+        text: String,
+    },
     Update {
         status: crate::update::Status,
         asked: bool,

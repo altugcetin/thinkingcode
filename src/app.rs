@@ -200,6 +200,7 @@ pub struct Run {
     pub interrupted: Option<Instant>,
     pub excluded: Vec<String>,
     pub queue: VecDeque<String>,
+    pub steered: Vec<(usize, String)>,
     pub cost: Option<f64>,
     pub label: String,
     pub context: u64,
@@ -446,6 +447,8 @@ pub struct App {
     pub update: Option<Status>,
     installed: Option<String>,
     pub git: HashMap<String, Option<crate::git::Info>>,
+    pub background: HashMap<String, Vec<crate::bus::BgTask>>,
+    bg_phase: u128,
     git_next: Instant,
     git_busy: Option<Instant>,
     pub usage_scroll: Smooth,
@@ -787,6 +790,8 @@ impl App {
             update: None,
             installed: None,
             git: HashMap::new(),
+            background: HashMap::new(),
+            bg_phase: 0,
             git_next: Instant::now(),
             git_busy: None,
             usage_scroll: Smooth::new(0.0),
@@ -1689,6 +1694,15 @@ impl App {
         match msg {
             AppMsg::Attached { pane, loaded } => self.on_attached(pane, loaded),
             AppMsg::Update { status, asked } => self.on_update(status, asked),
+            AppMsg::SteerFailed { thread, text } => {
+                if let Some(run) = self.runs.get_mut(&thread) {
+                    run.steered.retain(|(_, t)| *t != text);
+                    run.queue.push_front(text);
+                    self.toast("Couldn't send it during the turn · it's queued", true);
+                } else {
+                    self.send_user(&thread, text);
+                }
+            }
             AppMsg::Git(list) => {
                 let took = self.git_busy.take().map_or(Duration::ZERO, |t| t.elapsed());
                 self.git_next = Instant::now() + (took * 10).max(Duration::from_secs(3));
@@ -1846,6 +1860,7 @@ impl App {
                 .iter()
                 .filter(|(t, since)| {
                     !self.runs.contains_key(*t)
+                        && !self.background.contains_key(*t)
                         && now.duration_since(**since) > Duration::from_secs(600)
                 })
                 .map(|(t, _)| t.clone())
@@ -1854,6 +1869,11 @@ impl App {
                 self.claude.remove(&t);
                 self.claude_idle.remove(&t);
             }
+        }
+        let phase = self.started.elapsed().as_millis() / 220;
+        if !self.background.is_empty() && phase != self.bg_phase {
+            self.bg_phase = phase;
+            self.dirty = true;
         }
         ambient |= self.panes.iter().any(|p| {
             let thread = if p.id == self.focused {
@@ -2237,6 +2257,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('e') => return self.cycle_effort(),
+                KeyCode::Char('s') => return self.send_now(),
                 KeyCode::Char('y') => return self.cycle_permission(),
                 KeyCode::Char('t') => {
                     self.show_tools = !self.show_tools;
@@ -2979,6 +3000,7 @@ impl App {
             KeyCode::Right => self.editor.right(),
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
+            KeyCode::Up if self.editor.is_empty() && self.take_queued() => {}
             KeyCode::Up => {
                 if !self.editor.up() {
                     self.editor.history_prev();
@@ -4024,6 +4046,7 @@ impl App {
             self.runs.remove(id);
         }
         self.claude.remove(id);
+        self.background.remove(id);
         self.perms.retain(|p| p.0 != id);
         self.store.delete_thread(id);
         self.cache.retain(|k, _| !k.starts_with(id));
@@ -4132,13 +4155,34 @@ impl App {
         let picked = if auto {
             let mut skip = excluded.clone();
             skip.extend(self.unsupported(&target));
-            accounts::pick(
-                &self.accounts,
-                target.harness,
-                self.store.state.settings.limit_threshold,
-                &skip,
-                &self.busy(),
-            )
+            let threshold = self.store.state.settings.limit_threshold;
+            let live = self
+                .claude
+                .get(tid)
+                .filter(|r| target.harness == Harness::Claude && r.alive())
+                .map(|r| r.key.account.clone());
+            let last = th
+                .bindings
+                .iter()
+                .filter(|b| b.harness == target.harness)
+                .max_by_key(|b| b.used_at)
+                .map(|b| b.account.clone());
+            live.or(last)
+                .filter(|id| !skip.contains(id))
+                .filter(|id| {
+                    self.accounts
+                        .iter()
+                        .any(|a| a.id == *id && accounts::usable(a, threshold))
+                })
+                .or_else(|| {
+                    accounts::pick(
+                        &self.accounts,
+                        target.harness,
+                        threshold,
+                        &skip,
+                        &self.busy(),
+                    )
+                })
         } else {
             Some(target.account.clone())
         };
@@ -4190,6 +4234,7 @@ impl App {
             interrupted: None,
             excluded,
             queue,
+            steered: Vec::new(),
             cost: None,
             label: self.model_label(target.harness, &target.model),
             context: 0,
@@ -4302,7 +4347,9 @@ impl App {
                 if reusable {
                     run.generation = self.claude_generation(tid).unwrap_or(generation);
                 } else {
-                    self.claude.remove(tid);
+                    if self.claude.remove(tid).is_some() {
+                        self.drop_background(tid, "the chat moved to another account or model");
+                    }
                     let spec = ClaudeSpec {
                         bin: self.claude_bin.clone(),
                         home: acct.home.clone(),
@@ -4615,6 +4662,55 @@ impl App {
             && self.claude.get(tid).is_some_and(|r| !r.alive())
         {
             self.claude.remove(tid);
+            self.drop_background(tid, "the Claude process exited");
+        }
+        let live = generation == 0
+            || (self.claude_generation(tid) == Some(generation) && self.claude.contains_key(tid));
+        match &ev {
+            HarnessEvent::Background(tasks) => {
+                if live {
+                    if tasks.is_empty() {
+                        self.background.remove(tid);
+                    } else {
+                        self.background.insert(tid.to_string(), tasks.clone());
+                    }
+                    self.dirty = true;
+                }
+                return;
+            }
+            HarnessEvent::TaskDone { id, status } => {
+                let task = self
+                    .background
+                    .get(tid)
+                    .and_then(|l| l.iter().find(|t| t.id == *id))
+                    .cloned();
+                if let Some(task) = task {
+                    let (mark, word) = match status.as_str() {
+                        "completed" => ("✓", "finished"),
+                        "failed" => ("✗", "failed"),
+                        _ => ("■", "stopped"),
+                    };
+                    self.notice(
+                        tid,
+                        format!(
+                            "{mark} Background task {word}: {}",
+                            one_line(&task.description, 70)
+                        ),
+                        false,
+                    );
+                    self.store.save_thread(tid);
+                }
+                return;
+            }
+            HarnessEvent::TextDelta { .. }
+            | HarnessEvent::ThinkingDelta { .. }
+            | HarnessEvent::Commit { .. }
+            | HarnessEvent::ToolStart { .. }
+                if live && generation != 0 && !self.runs.contains_key(tid) =>
+            {
+                self.adopt_turn(tid, generation);
+            }
+            _ => {}
         }
         let Some(run) = self.runs.get_mut(tid) else {
             return;
@@ -4792,7 +4888,9 @@ impl App {
                     a.sync_bars();
                 }
             }
-            HarnessEvent::Spend { .. } => {}
+            HarnessEvent::Spend { .. }
+            | HarnessEvent::Background(_)
+            | HarnessEvent::TaskDone { .. } => {}
             HarnessEvent::Warn(w) => self.toast(one_line(&w, 90), false),
             HarnessEvent::Done {
                 error,
@@ -4811,6 +4909,121 @@ impl App {
         }
         if let Some((error, limited)) = finish {
             self.finalize(tid, error, limited);
+        }
+    }
+
+    fn adopt_turn(&mut self, tid: &str, generation: u64) {
+        let Some(key) = self.claude.get(tid).map(|r| r.key.clone()) else {
+            return;
+        };
+        let run = Run {
+            prompt: String::new(),
+            account: key.account.clone(),
+            auto: false,
+            harness: Harness::Claude,
+            model: key.model.clone(),
+            generation,
+            native: Some(key.session.clone()),
+            blocks: Vec::new(),
+            partial: None,
+            tool_live: HashMap::new(),
+            started: Instant::now(),
+            interrupted: None,
+            excluded: Vec::new(),
+            queue: VecDeque::new(),
+            steered: Vec::new(),
+            cost: None,
+            label: self.model_label(Harness::Claude, &key.model),
+            context: 0,
+            window: 0,
+        };
+        self.claude_idle.remove(tid);
+        self.runs.insert(tid.to_string(), run);
+        self.chat_pending = true;
+    }
+
+    fn take_queued(&mut self) -> bool {
+        let Some(text) = self
+            .current
+            .as_ref()
+            .and_then(|t| self.runs.get_mut(t))
+            .and_then(|r| r.queue.pop_back())
+        else {
+            return false;
+        };
+        self.editor.insert_str(&text);
+        self.palette_refresh();
+        true
+    }
+
+    fn drop_background(&mut self, tid: &str, why: &str) {
+        if let Some(list) = self.background.remove(tid)
+            && !list.is_empty()
+        {
+            let what = if list.len() == 1 {
+                format!("Background task \"{}\"", one_line(&list[0].description, 50))
+            } else {
+                format!("{} background tasks", list.len())
+            };
+            self.notice(tid, format!("■ {what} stopped: {why}"), false);
+        }
+    }
+
+    fn send_now(&mut self) {
+        let Some(tid) = self.current.clone() else {
+            return;
+        };
+        if !self.runs.contains_key(&tid) {
+            return self.submit();
+        }
+        if !self.attaching.is_empty() {
+            self.toast("Still reading the attachment…", false);
+            return;
+        }
+        let typed =
+            (!self.editor.is_empty()).then(|| attach::expand(&self.editor.take(), &self.markers));
+        self.palette_refresh();
+        let run = self.runs.get_mut(&tid).unwrap();
+        let mut texts: Vec<String> = run.queue.drain(..).collect();
+        texts.extend(typed);
+        if texts.is_empty() {
+            self.toast("Nothing to send · type a message first", false);
+            return;
+        }
+        let text = texts.join("\n\n");
+        if run.interrupted.is_some() {
+            run.queue.push_back(text);
+            self.toast("Stopping the turn · the message is queued", false);
+            return;
+        }
+        let at = run.blocks.len() + usize::from(run.partial.is_some());
+        run.steered.push((at, text.clone()));
+        let (harness, account) = (run.harness, run.account.clone());
+        if let Some(s) = self.scrolls.get_mut(&tid) {
+            s.follow = true;
+            s.offset.target = 0.0;
+        }
+        self.chat_pending = true;
+        match harness {
+            Harness::Claude => match self.claude.get(&tid) {
+                Some(r) => r.send(RunnerCmd::Prompt(text)),
+                None => {
+                    let _ = self.bus.send(AppMsg::SteerFailed { thread: tid, text });
+                }
+            },
+            Harness::Codex => {
+                let hub = self.codex.clone();
+                let bus = self.bus.clone();
+                tokio::spawn(async move {
+                    let sent = match hub.existing(&account).await {
+                        Some(c) => c.steer(&tid, &text).await.is_ok(),
+                        None => false,
+                    };
+                    if !sent {
+                        let _ = bus.send(AppMsg::SteerFailed { thread: tid, text });
+                    }
+                });
+            }
         }
     }
 
@@ -4837,7 +5050,12 @@ impl App {
                     .unwrap_or(now() + 3600),
             );
         }
-        if rate_limited && run.auto && run.blocks.is_empty() && !interrupted {
+        if rate_limited
+            && run.auto
+            && run.blocks.is_empty()
+            && run.steered.is_empty()
+            && !interrupted
+        {
             let mut excluded = run.excluded.clone();
             excluded.push(run.account.clone());
             let next = accounts::pick(
@@ -4860,21 +5078,37 @@ impl App {
                 return;
             }
         }
-        let has_output = !run.blocks.is_empty();
+        let has_output = !run.blocks.is_empty() || !run.steered.is_empty();
         if let Some(th) = self.store.threads.get_mut(tid) {
-            if has_output {
-                th.messages.push(Message {
-                    id: new_id(),
-                    role: Role::Assistant,
-                    blocks: run.blocks,
-                    origin: Some(Origin {
-                        harness: run.harness,
-                        model: run.model.clone(),
-                        account: run.account.clone(),
-                        label: Some(run.label.clone()),
-                    }),
-                    ts: now(),
-                });
+            let origin = Origin {
+                harness: run.harness,
+                model: run.model.clone(),
+                account: run.account.clone(),
+                label: Some(run.label.clone()),
+            };
+            let reply = |blocks: Vec<Block>| Message {
+                id: new_id(),
+                role: Role::Assistant,
+                blocks,
+                origin: Some(origin.clone()),
+                ts: now(),
+                steered: false,
+            };
+            let mut rest = std::mem::take(&mut run.blocks);
+            let mut taken = 0;
+            for (at, text) in std::mem::take(&mut run.steered) {
+                let tail = rest.split_off(at.saturating_sub(taken).min(rest.len()));
+                taken += rest.len();
+                if !rest.is_empty() {
+                    th.messages.push(reply(rest));
+                }
+                let mut said = Message::user(text);
+                said.steered = true;
+                th.messages.push(said);
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                th.messages.push(reply(rest));
             }
             if let Some(native) = &run.native
                 && (has_output || interrupted || error.is_none())
@@ -5351,6 +5585,7 @@ mod live {
                     label: None,
                 }),
                 ts: now(),
+                steered: false,
             });
             th.target = Target {
                 harness: Harness::Claude,
@@ -5813,6 +6048,7 @@ mod live {
                 ],
                 origin: Some(Origin { harness: Harness::Claude, model: "opus".into(), account: "claude:work".into(), label: None}),
                 ts: now(),
+                steered: false,
             });
             th.messages.push(Message::notice(
                 "⇄ ✻ claude · opus → ⬡ codex · gpt-6.3-astra · 2 mesajlık bağlam eksiksiz aktarıldı"
@@ -5854,6 +6090,7 @@ mod live {
                 interrupted: None,
                 excluded: Vec::new(),
                 queue: VecDeque::new(),
+                steered: Vec::new(),
                 cost: None,
                 label: "GPT-6.3 Astra".into(),
                 context: 0,
@@ -6416,6 +6653,114 @@ mod palette {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn live_run(app: &mut App, tid: &str) {
+        app.runs.insert(
+            tid.to_string(),
+            Run {
+                prompt: "question goes here".into(),
+                account: "claude:work".into(),
+                auto: false,
+                harness: Harness::Claude,
+                model: "opus".into(),
+                generation: 0,
+                native: None,
+                blocks: vec![Block::Text {
+                    text: "first part".into(),
+                }],
+                partial: None,
+                tool_live: HashMap::new(),
+                started: Instant::now(),
+                interrupted: None,
+                excluded: Vec::new(),
+                queue: VecDeque::new(),
+                steered: Vec::new(),
+                cost: None,
+                label: "Opus 5.5".into(),
+                context: 0,
+                window: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn background_tasks_show_until_they_finish() {
+        let (mut app, root) = with_reply("hello");
+        let tid = app.current.clone().unwrap();
+        let task = crate::bus::BgTask {
+            id: "b1".into(),
+            kind: "local_bash".into(),
+            description: "Wait for the release build".into(),
+            started: now() - 75,
+        };
+        app.on_harness(&tid, 0, HarnessEvent::Background(vec![task]));
+        let view = shot(&mut app, 170, 44);
+        let status = view.lines().last().unwrap().to_string();
+        assert!(
+            status.contains("in background · Wait for the release build · 1m 1"),
+            "{status}"
+        );
+        assert!(["◐", "◓", "◑", "◒"].iter().any(|g| status.contains(g)));
+        app.on_harness(
+            &tid,
+            0,
+            HarnessEvent::TaskDone {
+                id: "b1".into(),
+                status: "completed".into(),
+            },
+        );
+        app.on_harness(&tid, 0, HarnessEvent::Background(Vec::new()));
+        let view = shot(&mut app, 170, 44);
+        assert!(view.contains("✓ Background task finished: Wait for the release build"));
+        assert!(!view.lines().last().unwrap().contains("in background"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn queued_and_mid_turn_messages_are_visible_and_kept_in_order() {
+        let (mut app, root) = with_reply("hello");
+        let tid = app.current.clone().unwrap();
+        live_run(&mut app, &tid);
+        typed(&mut app, "do this later");
+        press(&mut app, KeyCode::Enter);
+        let view = shot(&mut app, 150, 44);
+        assert!(view.contains("do this later"), "{view}");
+        assert!(view.contains("◷ queued · sends when this turn ends · ctrl+s sends now"));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.editor.text(), "do this later");
+        assert!(app.runs[&tid].queue.is_empty());
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.editor.is_empty());
+        assert_eq!(
+            app.runs[&tid].steered,
+            vec![(1, "do this later".to_string())]
+        );
+        let view = shot(&mut app, 150, 44);
+        assert!(view.contains("↳ sent during the turn"), "{view}");
+        app.runs.get_mut(&tid).unwrap().blocks.push(Block::Text {
+            text: "second part".into(),
+        });
+        app.finalize(&tid, None, false);
+        let th = &app.store.threads[&tid];
+        let tail: Vec<(Role, String, bool)> = th
+            .messages
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|m| (m.role, m.text(), m.steered))
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                (Role::Assistant, "first part".to_string(), false),
+                (Role::User, "do this later".to_string(), true),
+                (Role::Assistant, "second part".to_string(), false),
+            ]
+        );
+        assert!(shot(&mut app, 150, 44).contains("↳ sent during the turn"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn importing_chats_keeps_the_selected_project() {
         let (mut app, root) = app();
@@ -6567,6 +6912,7 @@ mod palette {
             blocks: vec![Block::Text { text: text.into() }],
             origin: None,
             ts: now(),
+            steered: false,
         });
         render(&mut app);
         (app, root)

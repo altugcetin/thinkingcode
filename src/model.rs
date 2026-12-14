@@ -132,6 +132,12 @@ pub struct Message {
     #[serde(default)]
     pub origin: Option<Origin>,
     pub ts: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub steered: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Message {
@@ -142,6 +148,7 @@ impl Message {
             blocks: vec![Block::Text { text }],
             origin: None,
             ts: now(),
+            steered: false,
         }
     }
 
@@ -152,6 +159,7 @@ impl Message {
             blocks: vec![Block::Text { text }],
             origin: None,
             ts: now(),
+            steered: false,
         }
     }
 

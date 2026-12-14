@@ -7,7 +7,8 @@ ThinkingCode has no agent of its own. It runs the official `claude` and `codex` 
 ## Features
 
 - **Switch between Claude and Codex in the middle of a chat.** The whole conversation goes along, including tool calls and their output.
-- **Use many accounts at once.** Each window can run on a different subscription. On `auto`, the least busy account with the lowest 5-hour usage is picked, and another one takes over when a limit is hit.
+- **Use many accounts at once.** Each window can run on a different subscription. On `auto`, a new chat gets the least busy account with the lowest 5-hour usage, keeps it while it has room, and moves to another one when a limit is near.
+- **See what is happening.** Background commands and agents show a spinning marker with their name and running time, a queued message stays visible until it is sent, and `Ctrl+S` sends a message right away, in the middle of a turn.
 - **One list of projects and chats.** Chats belong to the project, not to the tool. Existing Claude Code and Codex history is imported at launch.
 - **Split windows.** Run several chats side by side, then move, resize and zoom them from the keyboard.
 - **Usage screen.** See the 5-hour and weekly limits of the current account, of every Claude and OpenAI account, and tokens and cost per model and chat at API list prices.
@@ -74,6 +75,8 @@ To add a subscription, press `Ctrl+A`, choose **Add a Claude account** or **Add 
 | Key | Action |
 | --- | --- |
 | `Enter` | Send, or queue the message while a turn runs |
+| `Ctrl+S` | Send now, in the middle of the running turn |
+| `↑` on an empty box | Take the last queued message back to edit it |
 | `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | New line |
 | `Esc`, `Ctrl+C` | Stop the running turn |
 | `Ctrl+V`, `Alt+V` | Paste an image, video or file |

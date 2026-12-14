@@ -55,6 +55,47 @@ fn second(accent: Rgb) -> Rgb {
     }
 }
 
+fn orbit(app: &App) -> &'static str {
+    ["◐", "◓", "◑", "◒"][(app.started.elapsed().as_millis() / 220) as usize % 4]
+}
+
+fn background_spans(app: &App, tid: &str, trim: u8, accent: Rgb) -> Vec<Span<'static>> {
+    let Some(list) = app.background.get(tid).filter(|l| !l.is_empty()) else {
+        return Vec::new();
+    };
+    let first = &list[0];
+    let secs = (crate::model::now() - first.started).max(0);
+    let age = if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, secs / 60 % 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    };
+    let text = match trim {
+        0 if list.len() == 1 => format!(
+            "in background · {} · {age}",
+            truncate(&one_line_desc(&first.description), 40)
+        ),
+        0 => format!(
+            "{} in background · {} …",
+            list.len(),
+            truncate(&one_line_desc(&first.description), 30)
+        ),
+        1 | 2 => format!("{} in background", list.len()),
+        _ => list.len().to_string(),
+    };
+    vec![
+        Span::styled(format!("{} ", orbit(app)), theme::fg(accent)),
+        Span::styled(text, theme::fg(theme::DIM)),
+        Span::raw("   "),
+    ]
+}
+
+fn one_line_desc(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn harness_of_model(model: &str) -> Harness {
     if model.starts_with("claude") {
         Harness::Claude
@@ -415,6 +456,8 @@ fn draw_sidebar(buf: &mut Buffer, app: &mut App, r: Rect, status_y: u16, accent:
                     ("!".to_string(), theme::WARN)
                 } else if app.runs.contains_key(tid) {
                     (spinner(t).to_string(), theme::accent(h))
+                } else if app.background.get(tid).is_some_and(|l| !l.is_empty()) {
+                    (orbit(app).to_string(), theme::accent(h))
                 } else {
                     (
                         h.glyph().to_string(),
@@ -535,6 +578,17 @@ fn composer_meta(
         None => app.account_label(thread.map(String::as_str), &target),
     };
     spans.push(Span::styled(format!(" · {account}"), soft));
+    if multi
+        && let Some(n) = thread
+            .and_then(|t| app.background.get(t))
+            .map(Vec::len)
+            .filter(|n| *n > 0)
+    {
+        spans.push(Span::styled(
+            format!(" · {} {n} in background", orbit(app)),
+            soft,
+        ));
+    }
     if multi && let Some((tokens, limit)) = thread.and_then(|t| app.context_info(t)) {
         let left = room.saturating_sub(row_width(&spans));
         let fitting = [
@@ -1390,7 +1444,7 @@ fn editor_text(
     let buf = f.buffer_mut();
     if editor.is_empty() && editor.lines.len() == 1 {
         let ph = if running {
-            "working · what you type is queued"
+            "working · ⏎ queues your message · ctrl+s sends it now"
         } else if typing {
             "type a message  ·  / commands"
         } else {
@@ -1543,6 +1597,13 @@ fn status_spans(app: &App, accent: Rgb, t: f32, trim: u8) -> Vec<Span<'static>> 
         spans.extend(scanner(t, accent, theme::BG));
         spans.push(Span::styled("  esc ", theme::fg(theme::FG)));
         spans.push(Span::styled("interrupt   ", theme::fg(theme::DIM)));
+        if trim < 2 {
+            spans.push(Span::styled("ctrl+s ", theme::fg(theme::FG)));
+            spans.push(Span::styled("send now   ", theme::fg(theme::DIM)));
+        }
+    }
+    if let Some(tid) = &app.current {
+        spans.extend(background_spans(app, tid, trim, accent));
     }
     match app.predicted_account() {
         Some(id) => {
@@ -3281,7 +3342,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
             rect
         }
         Overlay::Help => {
-            let keys: [(&str, &str); 29] = [
+            let keys: [(&str, &str); 30] = [
                 ("/", "command palette: /model /account /usage /split …"),
                 (
                     "Alt+← ↑ ↓ →  ·  Alt+hjkl",
@@ -3302,6 +3363,10 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                     "open in new window · new chat · delete",
                 ),
                 ("Enter", "send (queues while a turn runs)"),
+                (
+                    "Ctrl+S  ·  ↑",
+                    "send now during a turn  ·  edit a queued message",
+                ),
                 ("Shift/Alt+Enter, Ctrl+J", "new line"),
                 (
                     "Ctrl+V  ·  drag and drop",
