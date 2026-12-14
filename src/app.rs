@@ -201,6 +201,7 @@ pub struct Run {
     pub excluded: Vec<String>,
     pub queue: VecDeque<String>,
     pub steered: Vec<(usize, String)>,
+    pub floor: Option<u64>,
     pub cost: Option<f64>,
     pub label: String,
     pub context: u64,
@@ -264,6 +265,8 @@ pub struct Hits {
     pub sidebar: Rect,
     pub chat: Rect,
     pub input: Rect,
+    pub input_text: Rect,
+    pub input_scroll: usize,
     pub side_rows: Vec<(u16, SideItem)>,
     pub chat_total: usize,
     pub chat_height: usize,
@@ -376,6 +379,8 @@ pub enum Pace {
     Motion,
 }
 
+pub const CLAUDE_PACK_AT: u64 = 200_000;
+
 pub const MOTION_FRAME: Duration = Duration::from_millis(8);
 pub const AMBIENT_FRAME: Duration = Duration::from_millis(16);
 
@@ -441,6 +446,8 @@ pub struct App {
     attaching: Vec<Instant>,
     pub selection: Option<Selection>,
     last_click: Option<(Instant, (u16, u16), u8)>,
+    input_drag: bool,
+    pub last_copy: Option<String>,
     pub copied: Option<String>,
     pub osc52: Option<String>,
     pub restart: bool,
@@ -784,6 +791,8 @@ impl App {
             attaching: Vec::new(),
             selection: None,
             last_click: None,
+            input_drag: false,
+            last_copy: None,
             copied: None,
             osc52: None,
             restart: false,
@@ -1026,6 +1035,7 @@ impl App {
                         context: imp.context,
                         window: 0,
                         used_at: imp.updated,
+                        floor: 0,
                     });
                     let tid = thread.id.clone();
                     self.store.insert_thread(thread);
@@ -1600,6 +1610,7 @@ impl App {
         }
         match k.code {
             KeyCode::Char('n') => self.split_pane(None, None),
+            KeyCode::Char('a') if !ctrl => self.open_accounts(),
             KeyCode::Char('v') if !ctrl => {
                 self.focus = Focus::Input;
                 self.attach(Source::Clipboard);
@@ -1907,6 +1918,28 @@ impl App {
                         && m.row < r.y + r.height
                 };
                 match m.kind {
+                    MouseEventKind::Down(MouseButton::Left)
+                        if self.overlay.is_none() && inside(self.hits.input_text) =>
+                    {
+                        let extend = m.modifiers.contains(KeyModifiers::SHIFT);
+                        self.press_input(m.column, m.row, extend);
+                    }
+                    MouseEventKind::Down(MouseButton::Middle)
+                        if self.overlay.is_none() && inside(self.hits.input) =>
+                    {
+                        self.focus = Focus::Input;
+                        self.attach(Source::Clipboard);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) if self.input_drag => {
+                        let at = self.input_pos(m.column, m.row);
+                        self.editor.place(at);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) if self.input_drag => {
+                        self.input_drag = false;
+                        if let Some(text) = self.editor.selected() {
+                            self.copy_selection(text);
+                        }
+                    }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                         if self.overlay.is_none() =>
                     {
@@ -2119,6 +2152,46 @@ impl App {
         });
     }
 
+    fn input_pos(&self, col: u16, row: u16) -> (usize, usize) {
+        let r = self.hits.input_text;
+        let x = col.saturating_sub(r.x) as usize;
+        let y = row.saturating_sub(r.y).min(r.height.saturating_sub(1)) as usize;
+        self.editor
+            .pos_at(r.width as usize, x, y + self.hits.input_scroll)
+    }
+
+    fn press_input(&mut self, col: u16, row: u16, extend: bool) {
+        self.focus = Focus::Input;
+        self.selection = None;
+        let at = self.input_pos(col, row);
+        let clicks = match self.last_click {
+            Some((when, pos, n))
+                if when.elapsed() < Duration::from_millis(400) && pos == (col, row) =>
+            {
+                n % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((Instant::now(), (col, row), clicks));
+        let (from, to) = match clicks {
+            2 => self.editor.word_at(at),
+            3 => ((at.0, 0), (at.0, self.editor.lines[at.0].chars().count())),
+            _ => {
+                if extend {
+                    self.editor.shift(true);
+                } else {
+                    self.editor.anchor = Some(at);
+                }
+                self.editor.place(at);
+                self.input_drag = true;
+                return;
+            }
+        };
+        self.editor.anchor = Some(from);
+        self.editor.place(to);
+        self.input_drag = true;
+    }
+
     fn copy_selection(&mut self, text: String) {
         let lines = text.lines().count();
         self.toast(
@@ -2129,6 +2202,10 @@ impl App {
             },
             false,
         );
+        if cfg!(test) {
+            self.last_copy = Some(text);
+            return;
+        }
         let bus = self.bus.clone();
         std::thread::spawn(move || {
             if !crate::clipboard::copy(&text) {
@@ -2217,6 +2294,12 @@ impl App {
         }
         if ctrl {
             match k.code {
+                KeyCode::Char('c') if self.editor.selection().is_some() => {
+                    if let Some(text) = self.editor.selected() {
+                        self.copy_selection(text);
+                    }
+                    return;
+                }
                 KeyCode::Char('c') => {
                     if let Some(t) = self.current.clone().filter(|t| self.runs.contains_key(t)) {
                         self.interrupt(&t);
@@ -2241,7 +2324,16 @@ impl App {
                     return;
                 }
                 KeyCode::Char('a') => {
-                    self.open_accounts();
+                    self.focus = Focus::Input;
+                    self.editor.select_all();
+                    return;
+                }
+                KeyCode::Char('x') => {
+                    if let Some(text) = self.editor.selected() {
+                        self.editor.delete_selection();
+                        self.palette_refresh();
+                        self.copy_selection(text);
+                    }
                     return;
                 }
                 KeyCode::Char('n') => return self.new_thread(),
@@ -2318,6 +2410,10 @@ impl App {
                 if self.focus == Focus::Sidebar {
                     self.sync_cursor();
                 }
+                return;
+            }
+            KeyCode::Esc if self.focus == Focus::Input && self.editor.selection().is_some() => {
+                self.editor.anchor = None;
                 return;
             }
             KeyCode::Esc if self.focus == Focus::Input && self.palette_visible() => {
@@ -2984,7 +3080,24 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        if matches!(
+            k.code,
+            KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+        ) {
+            self.editor.shift(shift);
+        }
         match k.code {
+            KeyCode::Up if shift => {
+                self.editor.up();
+            }
+            KeyCode::Down if shift => {
+                self.editor.down();
+            }
             KeyCode::Enter if shift || alt || ctrl => self.editor.newline(),
             KeyCode::Char('j') if ctrl => self.editor.newline(),
             KeyCode::Enter => self.submit(),
@@ -3452,7 +3565,7 @@ impl App {
 
     pub fn pack_at(h: Harness, window: u64) -> u64 {
         match h {
-            Harness::Claude => window * 8 / 10,
+            Harness::Claude => (window * 8 / 10).min(CLAUDE_PACK_AT),
             Harness::Codex => window * 7 / 10,
         }
     }
@@ -4199,7 +4312,7 @@ impl App {
             self.notice(
                 tid,
                 format!(
-                    "✗ No usable {} account · add one or log in with Ctrl+A",
+                    "✗ No usable {} account · add one or log in with Alt+A",
                     target.harness.label()
                 ),
                 false,
@@ -4209,7 +4322,7 @@ impl App {
         if !acct.logged_in {
             self.notice(
                 tid,
-                format!("✗ {} is not logged in · Ctrl+A → l", acct.id),
+                format!("✗ {} is not logged in · Alt+A → l", acct.id),
                 false,
             );
             return;
@@ -4235,6 +4348,7 @@ impl App {
             excluded,
             queue,
             steered: Vec::new(),
+            floor: None,
             cost: None,
             label: self.model_label(target.harness, &target.model),
             context: 0,
@@ -4279,7 +4393,8 @@ impl App {
                 } else {
                     repack.unwrap_or(Pack::LIGHT)
                 };
-                let ceiling = (self.window(tid, Harness::Claude, 0) * 6 / 10).min(330_000);
+                let ceiling =
+                    (self.window(tid, Harness::Claude, 0) * 6 / 10).min(CLAUDE_PACK_AT * 3 / 4);
                 let (session, resume, transferred) = match reuse {
                     Some(b) => (b.native_id, true, false),
                     None if prior.is_empty() => (new_id(), false, false),
@@ -4539,6 +4654,9 @@ impl App {
                 true,
             );
         }
+        if packed.is_some() {
+            run.floor = Some(0);
+        }
         self.runs.insert(tid.to_string(), run);
         if let Some(th) = self.store.threads.get_mut(tid) {
             th.updated = now();
@@ -4558,7 +4676,7 @@ impl App {
             Harness::Claude => 3_600i64,
             Harness::Codex => 1_800i64,
         };
-        if b.context >= hot {
+        if b.context >= hot && b.context >= b.floor + b.floor / 2 {
             return Some(Pack::DEEP);
         }
         let idle = b.used_at > 0 && now() - b.used_at > cold_after;
@@ -4733,6 +4851,9 @@ impl App {
             HarnessEvent::Context { tokens, window } => {
                 if tokens > 0 {
                     run.context = tokens;
+                    if run.floor == Some(0) {
+                        run.floor = Some(tokens);
+                    }
                 }
                 if let Some(w) = window {
                     run.window = w;
@@ -4932,6 +5053,7 @@ impl App {
             excluded: Vec::new(),
             queue: VecDeque::new(),
             steered: Vec::new(),
+            floor: None,
             cost: None,
             label: self.model_label(Harness::Claude, &key.model),
             context: 0,
@@ -5122,6 +5244,12 @@ impl App {
                     context: run.context,
                     window: run.window,
                     used_at: now(),
+                    floor: run.floor.filter(|f| *f > 0).unwrap_or_else(|| {
+                        th.bindings
+                            .iter()
+                            .find(|b| b.native_id == *native)
+                            .map_or(0, |b| b.floor)
+                    }),
                 });
             }
             th.updated = now();
@@ -5131,7 +5259,7 @@ impl App {
             self.notice(tid, "■ stopped".into(), false);
         } else if let Some(e) = error {
             let hint = if rate_limited {
-                " · switch account with Ctrl+A"
+                " · switch account with Alt+A"
             } else {
                 ""
             };
@@ -6091,6 +6219,7 @@ mod live {
                 excluded: Vec::new(),
                 queue: VecDeque::new(),
                 steered: Vec::new(),
+                floor: None,
                 cost: None,
                 label: "GPT-6.3 Astra".into(),
                 context: 0,
@@ -6318,6 +6447,7 @@ mod palette {
             context: 186_000,
             window: 0,
             used_at: now(),
+            floor: 0,
         });
 
         let it = app
@@ -6428,6 +6558,7 @@ mod palette {
             context: 91_800,
             window: 0,
             used_at: now(),
+            floor: 0,
         });
         app.overlay = Some(Overlay::Usage);
         for (w, h) in [(150, 44), (100, 34), (84, 24)] {
@@ -6490,6 +6621,7 @@ mod palette {
             context: 91_800,
             window: 0,
             used_at: now(),
+            floor: 0,
         });
         let mut seen = 0;
         for w in 1..60 {
@@ -6513,10 +6645,10 @@ mod palette {
         app.accounts.clear();
         let welcome = shot(&mut app, 150, 44);
         assert!(
-            welcome.contains("Ctrl+A   add a Claude or Codex account"),
+            welcome.contains("Alt+A   add a Claude or Codex account"),
             "{welcome}"
         );
-        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
         assert_eq!(
             app.account_rows(),
             vec![
@@ -6589,7 +6721,7 @@ mod palette {
         let th = app.store.threads.get_mut(&tid).unwrap();
         th.target.harness = Harness::Codex;
         th.target.account = "codex:main".into();
-        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
         assert!(matches!(app.overlay, Some(Overlay::Accounts { sel: 3 })));
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Char('n'));
@@ -6674,6 +6806,7 @@ mod palette {
                 excluded: Vec::new(),
                 queue: VecDeque::new(),
                 steered: Vec::new(),
+                floor: None,
                 cost: None,
                 label: "Opus 5.5".into(),
                 context: 0,
@@ -6762,6 +6895,52 @@ mod palette {
     }
 
     #[test]
+    fn the_message_box_selects_copies_cuts_and_follows_the_mouse() {
+        let (mut app, root) = with_reply("hello");
+        let ctrl = |app: &mut App, c: char| {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+        };
+        typed(&mut app, "one two");
+        ctrl(&mut app, 'a');
+        assert_eq!(app.editor.selected().as_deref(), Some("one two"));
+        typed(&mut app, "zebra quokka");
+        assert_eq!(app.editor.text(), "zebra quokka");
+        for _ in 0..6 {
+            app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        }
+        assert_eq!(app.editor.selected().as_deref(), Some("quokka"));
+        ctrl(&mut app, 'c');
+        assert_eq!(app.last_copy.take().as_deref(), Some("quokka"));
+        assert!(!app.runs.contains_key(&app.current.clone().unwrap()));
+        ctrl(&mut app, 'x');
+        assert_eq!(app.editor.text(), "zebra ");
+        assert_eq!(app.last_copy.take().as_deref(), Some("quokka"));
+        app.editor.insert_str("quokka");
+        press(&mut app, KeyCode::Home);
+        render(&mut app);
+        let z = find(&mut app, "zebra quokka");
+        mouse(&mut app, DOWN, (z.0 + 1, z.1));
+        mouse(&mut app, DRAG, (z.0 + 9, z.1));
+        mouse(&mut app, UP, (z.0 + 9, z.1));
+        assert_eq!(app.editor.selected().as_deref(), Some("ebra quo"));
+        assert_eq!(app.last_copy.take().as_deref(), Some("ebra quo"));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 44)).unwrap();
+        term.draw(|f| crate::ui::draw::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        assert_ne!(buf[(z.0 + 2, z.1)].bg, buf[(z.0 + 10, z.1)].bg);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.editor.selection(), None);
+        mouse(&mut app, DOWN, (z.0 + 8, z.1));
+        mouse(&mut app, UP, (z.0 + 8, z.1));
+        mouse(&mut app, DOWN, (z.0 + 8, z.1));
+        mouse(&mut app, UP, (z.0 + 8, z.1));
+        assert_eq!(app.editor.selected().as_deref(), Some("quokka"));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+        assert!(matches!(app.overlay, Some(Overlay::Accounts { .. })));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn importing_chats_keeps_the_selected_project() {
         let (mut app, root) = app();
         let work = root.join("work");
@@ -6815,6 +6994,7 @@ mod palette {
             context: 91_800,
             window: 0,
             used_at: now(),
+            floor: 0,
         });
         for (model, want) in [
             ("claude-opus-5-5", 1_000_000),
@@ -6824,7 +7004,8 @@ mod palette {
             app.store.threads.get_mut(&tid).unwrap().target.model = model.into();
             assert_eq!(app.context_info(&tid).unwrap().1, want, "{model}");
         }
-        assert_eq!(App::pack_at(Harness::Claude, 1_000_000), 800_000);
+        assert_eq!(App::pack_at(Harness::Claude, 1_000_000), 200_000);
+        assert_eq!(App::pack_at(Harness::Claude, 200_000), 160_000);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7084,6 +7265,7 @@ mod palette {
             context,
             window,
             used_at: now() - idle,
+            floor: 0,
         };
         assert_eq!(
             app.repack_mode(&tid, &b(50_000, 10, 0), Harness::Claude),
@@ -7091,14 +7273,26 @@ mod palette {
             "sıcak ve küçük: aynen sürer"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(420_000, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(190_000, 10, 0), Harness::Claude),
             None,
-            "1M pencerede 420k rahat sığar"
+            "pencere 1M ama 190k henüz paketlenmez"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(810_000, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(210_000, 10, 0), Harness::Claude),
             Some(Pack::DEEP),
             "büyük: derin paket"
+        );
+        let mut tight = b(230_000, 10, 0);
+        tight.floor = 180_000;
+        assert_eq!(
+            app.repack_mode(&tid, &tight, Harness::Claude),
+            None,
+            "son paket 180k'da kaldıysa hemen tekrar paketlemez"
+        );
+        tight.context = 280_000;
+        assert_eq!(
+            app.repack_mode(&tid, &tight, Harness::Claude),
+            Some(Pack::DEEP)
         );
         assert_eq!(
             app.repack_mode(&tid, &b(150_000, 7_200, 0), Harness::Claude),

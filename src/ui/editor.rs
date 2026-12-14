@@ -5,6 +5,7 @@ pub struct Editor {
     pub lines: Vec<String>,
     pub row: usize,
     pub col: usize,
+    pub anchor: Option<(usize, usize)>,
     history: Vec<String>,
     hist: Option<usize>,
     draft: String,
@@ -34,7 +35,128 @@ impl Editor {
         self.lines.iter().all(|l| l.trim().is_empty())
     }
 
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.anchor?;
+        let b = (self.row, self.col);
+        match a.cmp(&b) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Less => Some((a, b)),
+            std::cmp::Ordering::Greater => Some((b, a)),
+        }
+    }
+
+    pub fn selected(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selection()?;
+        let part = |r: usize, from: usize, to: usize| -> String {
+            self.lines[r]
+                .chars()
+                .skip(from)
+                .take(to.saturating_sub(from))
+                .collect()
+        };
+        if r0 == r1 {
+            return Some(part(r0, c0, c1));
+        }
+        let mut out = vec![part(r0, c0, usize::MAX)];
+        out.extend(self.lines[r0 + 1..r1].iter().cloned());
+        out.push(part(r1, 0, c1));
+        Some(out.join("\n"))
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(((r0, c0), (r1, c1))) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        let tail = self.lines[r1][byte_at(&self.lines[r1], c1)..].to_string();
+        let head = byte_at(&self.lines[r0], c0);
+        self.lines[r0].truncate(head);
+        self.lines[r0].push_str(&tail);
+        self.lines.drain(r0 + 1..=r1);
+        self.row = r0;
+        self.col = c0;
+        self.anchor = None;
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some((0, 0));
+        self.row = self.lines.len() - 1;
+        self.col = char_len(&self.lines[self.row]);
+    }
+
+    pub fn shift(&mut self, extend: bool) {
+        if !extend {
+            self.anchor = None;
+        } else if self.anchor.is_none() {
+            self.anchor = Some((self.row, self.col));
+        }
+    }
+
+    pub fn place(&mut self, at: (usize, usize)) {
+        self.row = at.0.min(self.lines.len() - 1);
+        self.col = at.1.min(char_len(&self.lines[self.row]));
+    }
+
+    pub fn word_at(&self, at: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+        let chars: Vec<char> = self.lines[at.0].chars().collect();
+        let kind = |c: char| c.is_alphanumeric() || c == '_';
+        let mut a = at.1.min(chars.len());
+        let mut b = a;
+        let probe = chars.get(a).or(a.checked_sub(1).and_then(|i| chars.get(i)));
+        let Some(&first) = probe else {
+            return (at, at);
+        };
+        let same = |c: char| kind(c) == kind(first) && c.is_whitespace() == first.is_whitespace();
+        while a > 0 && same(chars[a - 1]) {
+            a -= 1;
+        }
+        while b < chars.len() && same(chars[b]) {
+            b += 1;
+        }
+        ((at.0, a), (at.0, b))
+    }
+
+    pub fn visual_rows(&self, width: usize) -> Vec<(usize, usize, usize)> {
+        let width = width.max(4);
+        let mut out = Vec::new();
+        for (r, line) in self.lines.iter().enumerate() {
+            let (mut start, mut w) = (0, 0);
+            for (i, ch) in line.chars().enumerate() {
+                let cw = ch.width().unwrap_or(0);
+                if w + cw > width {
+                    out.push((r, start, i));
+                    start = i;
+                    w = 0;
+                }
+                w += cw;
+            }
+            out.push((r, start, char_len(line)));
+        }
+        out
+    }
+
+    pub fn pos_at(&self, width: usize, x: usize, y: usize) -> (usize, usize) {
+        let rows = self.visual_rows(width);
+        let (r, start, end) = rows[y.min(rows.len() - 1)];
+        let mut w = 0;
+        for (i, ch) in self.lines[r]
+            .chars()
+            .enumerate()
+            .skip(start)
+            .take(end - start)
+        {
+            let cw = ch.width().unwrap_or(0);
+            if w + cw.div_ceil(2) > x {
+                return (r, i);
+            }
+            w += cw;
+        }
+        (r, end)
+    }
+
     pub fn set(&mut self, text: &str) {
+        self.anchor = None;
         self.lines = text.split('\n').map(str::to_string).collect();
         if self.lines.is_empty() {
             self.lines.push(String::new());
@@ -47,6 +169,7 @@ impl Editor {
         self.lines = vec![String::new()];
         self.row = 0;
         self.col = 0;
+        self.anchor = None;
         self.hist = None;
     }
 
@@ -60,6 +183,7 @@ impl Editor {
     }
 
     pub fn insert(&mut self, ch: char) {
+        self.delete_selection();
         let line = &mut self.lines[self.row];
         let b = byte_at(line, self.col);
         line.insert(b, ch);
@@ -67,6 +191,7 @@ impl Editor {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        self.delete_selection();
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         for (i, part) in s.split('\n').enumerate() {
             if i > 0 {
@@ -79,6 +204,7 @@ impl Editor {
     }
 
     pub fn newline(&mut self) {
+        self.delete_selection();
         let line = &mut self.lines[self.row];
         let b = byte_at(line, self.col);
         let tail = line.split_off(b);
@@ -111,6 +237,9 @@ impl Editor {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let chip = self.chip_before();
         if chip > 0 {
             self.remove_back(chip);
@@ -130,6 +259,9 @@ impl Editor {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let chip = self.chip_after();
         if chip > 0 {
             self.col += chip;
@@ -148,6 +280,9 @@ impl Editor {
     }
 
     pub fn delete_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.col == 0 {
             self.backspace();
             return;
@@ -172,6 +307,9 @@ impl Editor {
     }
 
     pub fn kill_to_start(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let line = &mut self.lines[self.row];
         let b = byte_at(line, self.col);
         line.replace_range(..b, "");
@@ -364,6 +502,47 @@ mod tests {
         e.insert_str("[x #3]");
         e.backspace();
         assert_eq!(e.text(), "look [x #3 here");
+    }
+
+    #[test]
+    fn selections_copy_replace_and_map_from_the_mouse() {
+        let mut e = Editor::new();
+        e.insert_str("first line\nsecond line here");
+        e.select_all();
+        assert_eq!(
+            e.selected().as_deref(),
+            Some("first line\nsecond line here")
+        );
+        e.insert('x');
+        assert_eq!(e.text(), "x");
+        e.set("hello brave new world");
+        e.home();
+        e.word_right();
+        e.shift(true);
+        e.word_right();
+        e.word_right();
+        assert_eq!(e.selected().as_deref(), Some("brave new "));
+        e.backspace();
+        assert_eq!(e.text(), "hello world");
+        e.set("ab\ncd\nef");
+        e.anchor = Some((0, 1));
+        e.place((2, 1));
+        assert_eq!(e.selected().as_deref(), Some("b\ncd\ne"));
+        assert!(e.delete_selection());
+        assert_eq!((e.text().as_str(), e.row, e.col), ("af", 0, 1));
+        e.set("héllo world\nsecond");
+        let (rows, _) = e.layout(5);
+        let mapped: Vec<String> = e
+            .visual_rows(5)
+            .iter()
+            .map(|(r, a, b)| e.lines[*r].chars().skip(*a).take(b - a).collect())
+            .collect();
+        assert_eq!(mapped, rows);
+        assert_eq!(e.pos_at(5, 0, 1), (0, 5));
+        assert_eq!(e.pos_at(5, 2, 1), (0, 7));
+        assert_eq!(e.pos_at(5, 99, 3), (1, 5));
+        assert_eq!(e.pos_at(5, 99, 9), (1, 6));
+        assert_eq!(e.word_at((0, 8)), ((0, 6), (0, 11)));
     }
 
     #[test]

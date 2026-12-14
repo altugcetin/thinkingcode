@@ -12,7 +12,7 @@ ThinkingCode has no agent of its own. It runs the official `claude` and `codex` 
 - **One list of projects and chats.** Chats belong to the project, not to the tool. Existing Claude Code and Codex history is imported at launch.
 - **Split windows.** Run several chats side by side, then move, resize and zoom them from the keyboard.
 - **Usage screen.** See the 5-hour and weekly limits of the current account, of every Claude and OpenAI account, and tokens and cost per model and chat at API list prices.
-- **Lossless context saving.** Old tool output is moved to a local archive instead of being summarized. The model can read back the exact original at any time.
+- **Lossless context saving.** Once a chat passes 200k tokens, old tool output is moved to a local archive instead of being summarized, so every request stays small and uses less of your limits. The model can read back the exact original at any time.
 - **Git status.** The repository, branch, changed files and commits ahead or behind are shown for the project folder.
 - **Images, videos and files.** Paste them, drag them in or use `/attach`.
 - **Automatic updates.** New versions are checked at launch and every 6 hours. `/update off` turns this off.
@@ -60,7 +60,7 @@ cargo install --locked --git https://github.com/altugcetin/thinkingcode
 
 Run `thinkingcode` inside a project folder, type a message and press `Enter`. Press `/` for commands and `F2` for all shortcuts.
 
-To add a subscription, press `Ctrl+A`, choose **Add a Claude account** or **Add a Codex account**, and log in in your browser. This also works before you have any account.
+To add a subscription, press `Alt+A`, choose **Add a Claude account** or **Add a Codex account**, and log in in your browser. This also works before you have any account.
 
 - The first account of each kind goes to `~/.claude` or `~/.codex`, so the `claude` and `codex` commands use it too.
 - Later accounts need a name and get their own folder, such as `~/.claude-work`.
@@ -79,19 +79,21 @@ To add a subscription, press `Ctrl+A`, choose **Add a Claude account** or **Add 
 | `↑` on an empty box | Take the last queued message back to edit it |
 | `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | New line |
 | `Esc`, `Ctrl+C` | Stop the running turn |
-| `Ctrl+V`, `Alt+V` | Paste an image, video or file |
+| `Ctrl+V`, `Alt+V`, middle click | Paste text, an image, a video or a file |
+| `Ctrl+A`, `Shift+arrows` | Select all, or part of the message you are writing |
+| `Ctrl+C`, `Ctrl+X` | Copy or cut the selected text |
 | `↑` `↓` | Previous and next message you sent |
 | `PgUp` `PgDn`, mouse wheel | Scroll |
 | `Ctrl+Home`, `Ctrl+End` | Jump to the start or end of the chat |
 | `Ctrl+T` | Show tool output in full or as a summary |
-| Mouse drag, double or triple click | Select text, a word or a line, and copy it |
+| Mouse drag, double or triple click | Select text, a word or a line in the chat or the message box, and copy it |
 
 ### Model, account and project
 
 | Key | Action |
 | --- | --- |
 | `Ctrl+P` | Choose the model, effort and account |
-| `Ctrl+A` | Accounts, limits, login and adding an account |
+| `Alt+A` | Accounts, limits, login and adding an account |
 | `Ctrl+E` | Change the reasoning effort |
 | `Ctrl+Y` | Change the permission mode |
 | `Ctrl+N` | New chat |

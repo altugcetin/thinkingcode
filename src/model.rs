@@ -193,6 +193,8 @@ pub struct Binding {
     pub window: u64,
     #[serde(default)]
     pub used_at: i64,
+    #[serde(default)]
+    pub floor: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

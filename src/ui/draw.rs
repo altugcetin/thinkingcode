@@ -989,7 +989,7 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
         accent,
         (input_rect.width as usize).saturating_sub(if running && multi { 15 } else { 5 }),
     );
-    draw_composer(
+    let (text_rect, scroll) = draw_composer(
         f,
         editor,
         input_rect,
@@ -1001,6 +1001,8 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
     );
     if is_focused {
         app.hits.input = input_rect;
+        app.hits.input_text = text_rect;
+        app.hits.input_scroll = scroll;
     }
     if let Some(p) = app.pane(id) {
         let age = p.born.elapsed().as_secs_f32();
@@ -1060,7 +1062,7 @@ fn welcome(f: &mut Frame, app: &App, r: Rect, anchor: Rect, accent: Rgb, t: f32)
     }
     if !compact {
         let first = (count(Harness::Claude) + count(Harness::Codex) == 0)
-            .then_some(("Ctrl+A", "add a Claude or Codex account"));
+            .then_some(("Alt+A", "add a Claude or Codex account"));
         let keys = first.into_iter().chain([
             ("/", "commands"),
             ("/model", "change model or harness"),
@@ -1437,11 +1439,47 @@ fn editor_text(
     accent: Rgb,
     typing: bool,
     running: bool,
-) {
+) -> usize {
     let (rows, (cx, cy)) = editor.layout(area.width as usize);
     let h = area.height as usize;
     let offset = cy.saturating_sub(h.saturating_sub(1));
     let buf = f.buffer_mut();
+    if let Some(((r0, c0), (r1, c1))) = editor.selection() {
+        let shade = theme::c(theme::lerp(theme::FIELD, accent, 0.45));
+        for (i, (line, start, end)) in editor
+            .visual_rows(area.width as usize)
+            .into_iter()
+            .enumerate()
+            .skip(offset)
+            .take(h)
+        {
+            if line < r0 || line > r1 {
+                continue;
+            }
+            let from = if line == r0 { c0.max(start) } else { start };
+            let to = if line == r1 { c1.min(end) } else { end };
+            let breaks = line < r1 && end == editor.lines[line].chars().count();
+            if from >= to && !breaks {
+                continue;
+            }
+            let width_of = |a: usize, b: usize| -> u16 {
+                editor.lines[line]
+                    .chars()
+                    .skip(a)
+                    .take(b.saturating_sub(a))
+                    .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16)
+                    .sum()
+            };
+            let x0 = area.x + width_of(start, from);
+            let x1 = area.x + width_of(start, to.max(from)) + u16::from(breaks);
+            let y = area.y + (i - offset) as u16;
+            for x in x0..x1.min(area.right()) {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.bg = shade;
+                }
+            }
+        }
+    }
     if editor.is_empty() && editor.lines.len() == 1 {
         let ph = if running {
             "working · ⏎ queues your message · ctrl+s sends it now"
@@ -1492,6 +1530,7 @@ fn editor_text(
             y: area.y + (cy - offset) as u16,
         });
     }
+    offset
 }
 
 fn composer_rect(area: Rect, editor: &Editor, most: usize) -> Rect {
@@ -1517,9 +1556,9 @@ fn draw_composer(
     typing: bool,
     running: Option<f32>,
     scan: bool,
-) {
+) -> (Rect, usize) {
     if r.width < 10 || r.height < 3 {
-        return;
+        return (Rect::default(), 0);
     }
     let bar = if typing {
         accent
@@ -1554,7 +1593,8 @@ fn draw_composer(
         put(buf, text.right() - 8, body.bottom() - 1, dots, 8);
     }
     put(buf, text.x, body.bottom() - 1, meta, room);
-    editor_text(f, editor, text, accent, typing, running.is_some());
+    let offset = editor_text(f, editor, text, accent, typing, running.is_some());
+    (text, offset)
 }
 
 fn status_spans(app: &App, accent: Rgb, t: f32, trim: u8) -> Vec<Span<'static>> {
@@ -3342,7 +3382,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
             rect
         }
         Overlay::Help => {
-            let keys: [(&str, &str); 30] = [
+            let keys: [(&str, &str); 31] = [
                 ("/", "command palette: /model /account /usage /split …"),
                 (
                     "Alt+← ↑ ↓ →  ·  Alt+hjkl",
@@ -3367,6 +3407,10 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                     "Ctrl+S  ·  ↑",
                     "send now during a turn  ·  edit a queued message",
                 ),
+                (
+                    "Ctrl+A  ·  Shift+arrows",
+                    "select in the message box · Ctrl+C copy · Ctrl+X cut",
+                ),
                 ("Shift/Alt+Enter, Ctrl+J", "new line"),
                 (
                     "Ctrl+V  ·  drag and drop",
@@ -3378,7 +3422,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                 ),
                 ("Ctrl+P  ·  /model", "model / harness, context carries over"),
                 (
-                    "Ctrl+A  ·  /account",
+                    "Alt+A  ·  /account",
                     "accounts, limits, login, add an account",
                 ),
                 ("/usage", "limits per account and provider, tokens, cost"),
