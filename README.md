@@ -12,7 +12,7 @@ ThinkingCode has no agent of its own. It runs the official `claude` and `codex` 
 - **One list of projects and chats.** Chats belong to the project, not to the tool. Existing Claude Code and Codex history is imported at launch.
 - **Split windows.** Run several chats side by side, then move, resize and zoom them from the keyboard.
 - **Usage screen.** See the 5-hour and weekly limits of the current account, of every Claude and OpenAI account, and tokens and cost per model and chat at API list prices.
-- **Lossless context saving.** At the point where Claude Code would auto-compact (~360k tokens), or when the cache is cold anyway, old tool output is moved to a local archive instead of being summarized. The model can read back the exact original at any time.
+- **Lossless context saving.** At the point where Claude Code would auto-compact (~360k tokens), the chat is packed down to the size Claude Code keeps after compacting (~85k tokens). When the cache is cold anyway, it is folded before being rewritten. Old tool output, long earlier replies and, in very long chats, whole earlier turns are moved to a local archive instead of being summarized. The model can read back the exact original at any time.
 - **Git status.** The repository, branch, changed files and commits ahead or behind are shown for the project folder.
 - **Images, videos and files.** Paste them, drag them in or use `/attach`.
 - **Automatic updates.** New versions are checked at launch and every 6 hours. `/update off` turns this off.

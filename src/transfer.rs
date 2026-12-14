@@ -16,6 +16,9 @@ pub struct Pack {
     pub keep_recent: usize,
     pub detail: usize,
     pub fold: bool,
+    pub keep_turns: usize,
+    pub text_cap: usize,
+    pub span: usize,
 }
 
 impl Pack {
@@ -25,6 +28,9 @@ impl Pack {
         keep_recent: usize::MAX,
         detail: usize::MAX,
         fold: false,
+        keep_turns: usize::MAX,
+        text_cap: usize::MAX,
+        span: usize::MAX,
     };
     pub const LIGHT: Pack = Pack {
         min_output: 2048,
@@ -32,6 +38,9 @@ impl Pack {
         keep_recent: 20,
         detail: 60,
         fold: false,
+        keep_turns: usize::MAX,
+        text_cap: usize::MAX,
+        span: usize::MAX,
     };
     pub const DEEP: Pack = Pack {
         min_output: 1024,
@@ -39,6 +48,9 @@ impl Pack {
         keep_recent: 10,
         detail: 30,
         fold: false,
+        keep_turns: usize::MAX,
+        text_cap: usize::MAX,
+        span: usize::MAX,
     };
     pub const MAX: Pack = Pack {
         min_output: 256,
@@ -46,6 +58,9 @@ impl Pack {
         keep_recent: 10,
         detail: 20,
         fold: false,
+        keep_turns: usize::MAX,
+        text_cap: usize::MAX,
+        span: usize::MAX,
     };
     pub const FOLD: Pack = Pack {
         min_output: 256,
@@ -53,8 +68,38 @@ impl Pack {
         keep_recent: 8,
         detail: 16,
         fold: true,
+        keep_turns: usize::MAX,
+        text_cap: usize::MAX,
+        span: usize::MAX,
     };
-    const LADDER: [Pack; 4] = [Pack::LIGHT, Pack::DEEP, Pack::MAX, Pack::FOLD];
+    pub const TRIM: Pack = Pack {
+        min_output: 256,
+        min_input: 512,
+        keep_recent: 8,
+        detail: 16,
+        fold: true,
+        keep_turns: 6,
+        text_cap: 1024,
+        span: usize::MAX,
+    };
+    pub const INDEX: Pack = Pack {
+        min_output: 256,
+        min_input: 512,
+        keep_recent: 8,
+        detail: 16,
+        fold: true,
+        keep_turns: 6,
+        text_cap: 1024,
+        span: 6,
+    };
+    const LADDER: [Pack; 6] = [
+        Pack::LIGHT,
+        Pack::DEEP,
+        Pack::MAX,
+        Pack::FOLD,
+        Pack::TRIM,
+        Pack::INDEX,
+    ];
 
     fn stronger(self) -> impl Iterator<Item = Pack> {
         let start = Pack::LADDER.iter().position(|p| *p == self).unwrap_or(0);
@@ -80,6 +125,8 @@ struct Packer {
     pack: Pack,
     total: usize,
     index: usize,
+    turns: usize,
+    turn: usize,
     detailed: bool,
     seen: HashMap<String, String>,
     stats: PackStats,
@@ -221,6 +268,8 @@ impl Packer {
             pack,
             total,
             index: 0,
+            turns: msgs.iter().filter(|m| m.role == Role::User).count(),
+            turn: 0,
             detailed: true,
             seen: HashMap::new(),
             stats: PackStats::default(),
@@ -236,6 +285,35 @@ impl Packer {
 
     fn folds(&self, old: bool) -> bool {
         old && self.pack.fold
+    }
+
+    fn next_turn(&mut self) {
+        self.turn += 1;
+    }
+
+    fn text(&mut self, kind: &str, text: &str) -> Option<String> {
+        let old = self.turns.saturating_sub(self.turn) >= self.pack.keep_turns;
+        if !old || text.len() <= self.pack.text_cap {
+            return None;
+        }
+        self.stats.archived += 1;
+        self.stats.bytes += text.len();
+        let head: String = text.chars().take(self.pack.text_cap / 2).collect();
+        Some(format!(
+            "{}…\n{}",
+            head.trim_end(),
+            stub_compact(kind, "", text)
+        ))
+    }
+
+    fn trim_blocks(&mut self, content: &mut [Value]) {
+        for block in content {
+            if let Some(Value::String(text)) = block.get_mut("text")
+                && let Some(short) = self.text("earlier message", text)
+            {
+                *text = short;
+            }
+        }
     }
 
     fn fold(&mut self, calls: &mut Vec<FoldCall>) -> Option<String> {
@@ -367,6 +445,96 @@ fn push(out: &mut Vec<ApiMsg>, role: &'static str, block: Value, model: Option<S
     });
 }
 
+fn turn_text(group: &[&Message]) -> String {
+    let mut text = String::new();
+    for m in group {
+        match m.role {
+            Role::User => text.push_str(&format!("## user\n{}\n\n", m.text())),
+            Role::Assistant => {
+                for b in &m.blocks {
+                    match b {
+                        Block::Text { text: t } if !t.trim().is_empty() => {
+                            text.push_str(&format!("## assistant\n{t}\n\n"))
+                        }
+                        Block::Tool {
+                            id,
+                            name,
+                            input,
+                            output,
+                            is_error,
+                        } => text.push_str(&format!(
+                            "### tool call · {name} · {id}{}\ninput:\n{}\noutput:\n{}\n\n",
+                            if *is_error { " · failed" } else { "" },
+                            serde_json::to_string_pretty(input).unwrap_or_default(),
+                            output_of(output)
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            Role::Notice => {}
+        }
+    }
+    text
+}
+
+fn span<'a, 'b>(
+    msgs: &'b [&'a Message],
+    pack: Pack,
+) -> (Option<String>, &'b [&'a Message], PackStats) {
+    let mut stats = PackStats::default();
+    let turns = msgs.iter().filter(|m| m.role == Role::User).count();
+    if turns <= pack.span {
+        return (None, msgs, stats);
+    }
+    let first_kept = turns - pack.span + 1;
+    let mut seen = 0;
+    let cut = msgs
+        .iter()
+        .position(|m| {
+            if m.role == Role::User {
+                seen += 1;
+            }
+            seen == first_kept
+        })
+        .unwrap_or(msgs.len());
+    let mut groups: Vec<Vec<&Message>> = Vec::new();
+    for m in &msgs[..cut] {
+        if m.role == Role::User || groups.is_empty() {
+            groups.push(Vec::new());
+        }
+        if let Some(g) = groups.last_mut() {
+            g.push(*m);
+        }
+    }
+    let mut lines = Vec::new();
+    for (k, group) in groups.iter().enumerate() {
+        let text = turn_text(group);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let id = vault::put_text(&text);
+        stats.archived += 1;
+        stats.bytes += text.len();
+        let asked = group
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| one_line(&m.text(), 110))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "(continued)".into());
+        lines.push(format!("{} · {asked} · id={id}", k + 1));
+    }
+    if lines.is_empty() {
+        return (None, &msgs[cut..], stats);
+    }
+    let index = format!(
+        "[thinkingcode: the {} earlier turns of this chat are archived losslessly, one line per turn showing the user's request. Call the `recall` tool with a turn's id to read that turn byte-for-byte: messages, replies, tool calls and outputs.]\n{}",
+        lines.len(),
+        lines.join("\n")
+    );
+    (Some(index), &msgs[cut..], stats)
+}
+
 fn image_budget(msgs: &[&Message]) -> attach::Budget {
     let texts: Vec<String> = msgs
         .iter()
@@ -377,17 +545,24 @@ fn image_budget(msgs: &[&Message]) -> attach::Budget {
 }
 
 fn claude_messages(msgs: &[&Message], pack: Pack) -> (Vec<ApiMsg>, PackStats) {
+    let (index, msgs, spanned) = span(msgs, pack);
     let mut packer = Packer::new(pack, msgs);
+    packer.stats = spanned;
     let mut budget = image_budget(msgs);
     let mut out: Vec<ApiMsg> = Vec::new();
+    if let Some(text) = index {
+        push(&mut out, "user", json!({"type": "text", "text": text}), None);
+    }
     let mut n = 0usize;
     for m in msgs {
         match m.role {
             Role::User => {
+                packer.next_turn();
                 let text = m.text();
                 if !text.is_empty() {
-                    let content = attach::claude_content(&text, budget.skip(&text));
+                    let mut content = attach::claude_content(&text, budget.skip(&text));
                     packer.stats.images += attach::image_bytes(&content);
+                    packer.trim_blocks(&mut content);
                     for block in content {
                         push(&mut out, "user", block, None);
                     }
@@ -408,6 +583,9 @@ fn claude_messages(msgs: &[&Message], pack: Pack) -> (Vec<ApiMsg>, PackStats) {
                                     model.clone(),
                                 );
                             }
+                            let text = packer
+                                .text("earlier reply", text)
+                                .unwrap_or_else(|| text.clone());
                             push(
                                 &mut out,
                                 "assistant",
@@ -537,41 +715,57 @@ fn safe_tool(name: &str) -> String {
     }
 }
 
-fn claude_fit(msgs: &[&Message], pack: Pack, target: u64) -> (Vec<ApiMsg>, PackStats, u64) {
-    let measure = |api: &[ApiMsg]| estimate(api.iter().flat_map(|m| m.content.iter()));
+fn fit<T>(
+    msgs: &[&Message],
+    pack: Pack,
+    target: u64,
+    build: impl Fn(&[&Message], Pack) -> (T, PackStats, u64),
+) -> (T, PackStats, u64) {
     if pack == Pack::OFF {
-        let (api, stats) = claude_messages(msgs, pack);
-        let tokens = measure(&api);
-        return (api, stats, tokens);
+        return build(msgs, pack);
     }
     let mut best = None;
     for p in pack.stronger() {
-        let (api, stats) = claude_messages(msgs, p);
-        let tokens = measure(&api);
-        best = Some((api, stats, tokens));
-        if tokens <= target {
+        let built = build(msgs, p);
+        let fits = built.2 <= target;
+        best = Some((built, p));
+        if fits {
             break;
         }
     }
-    best.expect("the ladder is never empty")
+    let (mut chosen, p) = best.expect("the ladder is never empty");
+    if p.span == usize::MAX || chosen.2 > target {
+        return chosen;
+    }
+    let turns = msgs.iter().filter(|m| m.role == Role::User).count();
+    let (mut lo, mut hi) = (p.span, turns);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let built = build(msgs, Pack { span: mid, ..p });
+        if built.2 <= target {
+            lo = mid;
+            chosen = built;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    chosen
+}
+
+fn claude_fit(msgs: &[&Message], pack: Pack, target: u64) -> (Vec<ApiMsg>, PackStats, u64) {
+    fit(msgs, pack, target, |m, p| {
+        let (api, stats) = claude_messages(m, p);
+        let tokens = estimate(api.iter().flat_map(|a| a.content.iter()));
+        (api, stats, tokens)
+    })
 }
 
 pub fn codex_fit(msgs: &[&Message], pack: Pack, target: u64) -> (Vec<Value>, PackStats, u64) {
-    if pack == Pack::OFF {
-        let (items, stats) = codex_items(msgs, pack);
+    fit(msgs, pack, target, |m, p| {
+        let (items, stats) = codex_items(m, p);
         let tokens = estimate(items.iter());
-        return (items, stats, tokens);
-    }
-    let mut best = None;
-    for p in pack.stronger() {
-        let (items, stats) = codex_items(msgs, p);
-        let tokens = estimate(items.iter());
-        best = Some((items, stats, tokens));
-        if tokens <= target {
-            break;
-        }
-    }
-    best.expect("the ladder is never empty")
+        (items, stats, tokens)
+    })
 }
 
 pub fn encode_cwd(cwd: &Path) -> String {
@@ -678,17 +872,24 @@ pub fn ensure_claude_session(
 }
 
 pub fn codex_items(msgs: &[&Message], pack: Pack) -> (Vec<Value>, PackStats) {
+    let (index, msgs, spanned) = span(msgs, pack);
     let mut packer = Packer::new(pack, msgs);
+    packer.stats = spanned;
     let mut budget = image_budget(msgs);
     let mut items = Vec::new();
+    if let Some(text) = index {
+        items.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}));
+    }
     let mut n = 0usize;
     for m in msgs {
         match m.role {
             Role::User => {
+                packer.next_turn();
                 let text = m.text();
                 if !text.is_empty() {
-                    let content = attach::codex_content(&text, budget.skip(&text));
+                    let mut content = attach::codex_content(&text, budget.skip(&text));
                     packer.stats.images += attach::image_bytes(&content);
+                    packer.trim_blocks(&mut content);
                     items.push(json!({"type": "message", "role": "user", "content": content}));
                 }
             }
@@ -700,6 +901,9 @@ pub fn codex_items(msgs: &[&Message], pack: Pack) -> (Vec<Value>, PackStats) {
                             if let Some(stub) = packer.fold(&mut folding) {
                                 items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": stub}]}));
                             }
+                            let text = packer
+                                .text("earlier reply", text)
+                                .unwrap_or_else(|| text.clone());
                             items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}));
                         }
                         Block::Tool {
@@ -1071,6 +1275,75 @@ mod tests {
     }
 
     #[test]
+    fn long_chats_index_old_turns_losslessly_and_fill_the_target() {
+        let dir = std::env::temp_dir().join(format!("tc-index-{}", new_id()));
+        crate::vault::init(dir.join("vault"));
+        let mut msgs = Vec::new();
+        for turn in 0..40 {
+            msgs.push(Message::user(format!(
+                "ask {turn}: {}",
+                "please look at this ".repeat(100)
+            )));
+            msgs.push(assistant(vec![
+                Block::Text {
+                    text: format!("answer {turn}: {}", "here is what I found ".repeat(150)),
+                },
+                Block::Tool {
+                    id: format!("toolu_{turn}"),
+                    name: "Bash".into(),
+                    input: json!({"command": format!("ls dir-{turn}")}),
+                    output: Some(format!("file-{turn}\n").repeat(200)),
+                    is_error: false,
+                },
+            ]));
+        }
+        let refs: Vec<&Message> = msgs.iter().collect();
+        let size = |p: Pack| {
+            let (api, _) = claude_messages(&refs, p);
+            estimate(api.iter().flat_map(|m| m.content.iter()))
+        };
+        let (fold, trim, index) = (size(Pack::FOLD), size(Pack::TRIM), size(Pack::INDEX));
+        assert!(fold > trim && trim > index, "{fold} {trim} {index}");
+        let (api, stats) = claude_messages(&refs, Pack::INDEX);
+        assert_eq!(api[0].role, "user");
+        let head = api[0].content[0]["text"].as_str().unwrap();
+        assert!(head.contains("the 34 earlier turns"), "{head}");
+        assert!(stats.archived >= 34);
+        let line = head.lines().find(|l| l.starts_with("1 · ask 0:")).unwrap();
+        let id = line.split("id=").nth(1).unwrap();
+        match crate::vault::get(id) {
+            Some(crate::vault::Item::Text(t)) => {
+                assert!(t.contains(&"please look at this ".repeat(100)));
+                assert!(t.contains(&"here is what I found ".repeat(150)));
+                assert!(t.contains(&"file-0\n".repeat(200)));
+            }
+            _ => panic!("turn not in the vault"),
+        }
+        let kept: String = api
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        assert!(kept.contains(&format!("answer 39: {}", "here is what I found ".repeat(150))));
+        let target = (index + trim) / 2;
+        let (api, _, tokens) = claude_fit(&refs, Pack::DEEP, target);
+        assert!(tokens <= target && tokens > index, "{index} < {tokens} <= {target}");
+        let uses = api
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| b["type"] == "tool_use")
+            .count();
+        let results = api
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| b["type"] == "tool_result")
+            .count();
+        assert_eq!(uses, results);
+        assert!(api.windows(2).all(|w| w[0].role != w[1].role));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     #[ignore]
     fn real_thread_fit() {
         let path = std::env::var("TC_THREAD").unwrap();
@@ -1094,3 +1367,5 @@ mod tests {
         println!("fit   ~{t} tokens");
     }
 }
+
+

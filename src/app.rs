@@ -428,6 +428,7 @@ pub enum Pace {
 }
 
 pub const CLAUDE_PACK_AT: u64 = 360_000;
+pub const CLAUDE_PACK_TO: u64 = 42_000;
 
 pub const MOTION_FRAME: Duration = Duration::from_millis(8);
 pub const AMBIENT_FRAME: Duration = Duration::from_millis(16);
@@ -4548,7 +4549,12 @@ impl App {
                 } else {
                     repack.unwrap_or(Pack::LIGHT)
                 };
-                let fit = App::pack_at(Harness::Claude, self.window(tid, Harness::Claude, 0)) / 2;
+                let half = App::pack_at(Harness::Claude, self.window(tid, Harness::Claude, 0)) / 2;
+                let fit = if repack == Some(Pack::DEEP) {
+                    CLAUDE_PACK_TO.min(half)
+                } else {
+                    half
+                };
                 let (session, resume, transferred) = match reuse {
                     Some(b) => (b.native_id, true, false),
                     None if prior.is_empty() => (new_id(), false, false),
