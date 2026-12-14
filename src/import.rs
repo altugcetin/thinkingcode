@@ -670,13 +670,13 @@ pub fn codex_rollout_stats(path: &Path, default_model: &str) -> (Stats, u64) {
             continue;
         };
         let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
-        context = n("input_tokens");
+        context = n("total_tokens").max(n("input_tokens"));
         let spend = crate::pricing::codex_spend(
             &model,
             n("input_tokens"),
             n("cached_input_tokens"),
             n("output_tokens"),
-            0,
+            n("cache_write_input_tokens"),
         );
         stats.add(&model, &spend);
     }

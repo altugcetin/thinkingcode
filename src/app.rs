@@ -1343,6 +1343,23 @@ impl App {
         }
     }
 
+    fn limit_baseline(&mut self, account: &str) -> Option<f64> {
+        self.settle_limits(account);
+        self.limit_wait.retain(|w| w.2 != account);
+        let mut shared = false;
+        for run in self.runs.values_mut().filter(|r| r.account == account) {
+            run.tally.limit_from = None;
+            shared = true;
+        }
+        if shared {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.id == account)
+            .and_then(|a| a.usage.five_now())
+    }
+
     pub fn refresh_usage(&mut self) {
         self.last_usage = Instant::now();
         for a in self
@@ -4491,11 +4508,7 @@ impl App {
             window: 0,
             tally: Tally::default(),
         };
-        run.tally.limit_from = self
-            .accounts
-            .iter()
-            .find(|a| a.id == run.account)
-            .and_then(|a| a.usage.five_now());
+        run.tally.limit_from = self.limit_baseline(&run.account);
         let mut packed: Option<(transfer::PackStats, u64, bool, u64)> = None;
         self.repack_next.remove(tid);
         let transferred = match target.harness {
@@ -5197,7 +5210,7 @@ impl App {
         let Some(key) = self.claude.get(tid).map(|r| r.key.clone()) else {
             return;
         };
-        let run = Run {
+        let mut run = Run {
             prompt: String::new(),
             account: key.account.clone(),
             auto: false,
@@ -5220,6 +5233,7 @@ impl App {
             window: 0,
             tally: Tally::default(),
         };
+        run.tally.limit_from = self.limit_baseline(&run.account);
         self.claude_idle.remove(tid);
         self.runs.insert(tid.to_string(), run);
         self.chat_pending = true;

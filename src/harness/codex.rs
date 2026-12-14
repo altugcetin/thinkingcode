@@ -217,7 +217,7 @@ impl CodexClient {
             });
         }
         if let Ok(v) = self.request("account/rateLimits/read", Value::Null).await
-            && let Some(u) = v.get("rateLimits").map(parse_rate)
+            && let Some(u) = main_rate(&v).map(parse_rate)
         {
             let _ = self.bus.send(AppMsg::Usage {
                 account: self.account.clone(),
@@ -459,7 +459,7 @@ impl CodexClient {
 
     fn on_notification(&self, method: &str, p: Value) {
         if method == "account/rateLimits/updated" {
-            if let Some(u) = p.get("rateLimits").map(parse_rate) {
+            if let Some(u) = main_rate(&p).map(parse_rate) {
                 let _ = self.bus.send(AppMsg::Usage {
                     account: self.account.clone(),
                     usage: u,
@@ -538,8 +538,17 @@ impl CodexClient {
                         !seen
                     })
                     .unwrap_or(false);
+                let current = match p.get("turnId").and_then(Value::as_str) {
+                    Some(turn) => self
+                        .turns
+                        .lock()
+                        .map(|t| t.get(&thread).is_some_and(|(_, active)| active == turn))
+                        .unwrap_or(false),
+                    None => true,
+                };
                 if let Some(tokens) = p
-                    .pointer("/tokenUsage/last/inputTokens")
+                    .pointer("/tokenUsage/last/totalTokens")
+                    .or_else(|| p.pointer("/tokenUsage/last/inputTokens"))
                     .and_then(Value::as_u64)
                 {
                     let window = p
@@ -547,7 +556,10 @@ impl CodexClient {
                         .and_then(Value::as_u64);
                     self.emit(&thread, HarnessEvent::Context { tokens, window });
                 }
-                if fresh && let Some(last) = p.pointer("/tokenUsage/last") {
+                if fresh
+                    && current
+                    && let Some(last) = p.pointer("/tokenUsage/last")
+                {
                     let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
                     let model = self
                         .models
@@ -656,18 +668,38 @@ impl CodexClient {
     }
 }
 
+fn main_rate(v: &Value) -> Option<&Value> {
+    let snapshot = v
+        .pointer("/rateLimitsByLimitId/codex")
+        .filter(|s| s.is_object())
+        .or_else(|| v.get("rateLimits"))?;
+    match snapshot.get("limitId").and_then(Value::as_str) {
+        Some(id) if id != "codex" => None,
+        _ => Some(snapshot),
+    }
+}
+
 fn parse_rate(snapshot: &Value) -> Usage {
     let mut u = Usage::default();
+    let monthly = matches!(
+        snapshot.get("planType").and_then(Value::as_str),
+        Some("free") | Some("go")
+    );
     for key in ["primary", "secondary"] {
         let Some(w) = snapshot.get(key).filter(|w| !w.is_null()) else {
             continue;
         };
         let used = w.get("usedPercent").and_then(Value::as_f64);
         let reset = w.get("resetsAt").and_then(Value::as_i64);
+        let fallback = match (key, monthly) {
+            ("primary", false) => 300,
+            ("primary", true) => 43_200,
+            _ => 10_080,
+        };
         let mins = w
             .get("windowDurationMins")
             .and_then(Value::as_i64)
-            .unwrap_or(if key == "primary" { 300 } else { 10080 });
+            .unwrap_or(fallback);
         if mins <= 1440 {
             u.five = used;
             u.five_reset = reset;
@@ -873,5 +905,25 @@ impl CodexHub {
 
     pub async fn forget(&self, account: &str) {
         self.clients.lock().await.remove(account);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limits_keep_the_main_codex_allowance() {
+        let read = json!({
+            "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 1.0}},
+            "rateLimitsByLimitId": {"codex": {"limitId": "codex", "primary": {"usedPercent": 7.0, "windowDurationMins": 300}, "secondary": {"usedPercent": 14.0, "windowDurationMins": 10080}}}
+        });
+        let u = parse_rate(main_rate(&read).unwrap());
+        assert_eq!((u.five, u.week), (Some(7.0), Some(14.0)));
+        let other = json!({"rateLimits": {"limitId": "codex_spark", "primary": {"usedPercent": 99.0}}});
+        assert!(main_rate(&other).is_none());
+        let free = json!({"rateLimits": {"planType": "free", "primary": {"usedPercent": 40.0}}});
+        let u = parse_rate(main_rate(&free).unwrap());
+        assert_eq!((u.five, u.week), (None, Some(40.0)));
     }
 }

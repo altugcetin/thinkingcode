@@ -39,8 +39,20 @@ fn openai(model: &str) -> Option<Rate> {
         "gpt-6-sol" => r(2.0, 0.20, 10.0, 4.0, 0.40, 15.0),
         "gpt-6-luna" => r(0.10, 0.01, 0.50, 0.20, 0.02, 0.75),
         "gpt-5.6-luna" => r(0.20, 0.02, 1.20, 0.40, 0.04, 1.80),
+        "gpt-5.6-sol" | "gpt-5.5" => r(5.0, 0.50, 30.0, 10.0, 1.0, 45.0),
+        "gpt-5.6-terra" => r(2.0, 0.20, 12.0, 4.0, 0.40, 18.0),
+        "gpt-5.4-mini" => r(0.75, 0.075, 4.5, 0.75, 0.075, 4.5),
         _ => return None,
     })
+}
+
+fn openai_write_premium(model: &str) -> f64 {
+    let m = model.to_lowercase();
+    if m.starts_with("gpt-6") || m.starts_with("gpt-5.6") {
+        1.25
+    } else {
+        1.0
+    }
 }
 
 fn claude(model: &str) -> Option<(f64, f64, f64)> {
@@ -133,12 +145,14 @@ pub fn codex_spend(
     output: u64,
     cache_write: u64,
 ) -> Spend {
-    let uncached = input_total.saturating_sub(cached);
+    let cached = cached.min(input_total);
+    let written = cache_write.min(input_total - cached);
+    let uncached = input_total - cached - written;
     let mut spend = Spend {
         input: uncached,
         output,
         cache_read: cached,
-        cache_write,
+        cache_write: written,
         cost: 0.0,
         priced: false,
     };
@@ -149,7 +163,12 @@ pub fn codex_spend(
         } else {
             (rate.input, rate.cached, rate.output)
         };
-        spend.cost = (uncached as f64 * i + cached as f64 * c + output as f64 * o) / 1e6;
+        let w = i * openai_write_premium(model);
+        spend.cost = (uncached as f64 * i
+            + cached as f64 * c
+            + written as f64 * w
+            + output as f64 * o)
+            / 1e6;
         spend.priced = true;
     }
     spend
@@ -200,5 +219,11 @@ mod tests {
         let l = codex_spend("gpt-6.3-astra", 300_000, 0, 0, 0);
         assert!((l.cost - 300_000.0 * 16.0 / 1e6).abs() < 1e-9);
         assert!(!codex_spend("bilinmeyen", 10, 0, 0, 0).priced);
+        let w = codex_spend("gpt-6.3-astra", 100_000, 40_000, 0, 10_000);
+        assert_eq!((w.input, w.cache_read, w.cache_write), (50_000, 40_000, 10_000));
+        assert_eq!(w.tokens(), 100_000);
+        let want = 50_000.0 * 8.0 + 40_000.0 * 0.4 + 10_000.0 * 10.0;
+        assert!((w.cost - want / 1e6).abs() < 1e-9);
+        assert!(codex_spend("gpt-5.5", 10, 0, 0, 0).priced);
     }
 }
