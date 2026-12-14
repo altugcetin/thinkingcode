@@ -1,0 +1,28 @@
+[package]
+name = "thinkingcode"
+version = "0.1.0"
+edition = "2024"
+description = "Claude Code and Codex in one terminal: shared projects, many accounts, lossless switching"
+repository = "https://github.com/altugcetin/thinkingcode"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+chrono = "0.4.46"
+dirs = "7.0.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+ratatui = "0.30"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time"] }
+unicode-width = "0.2.3"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -1,0 +1,104 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      wanted: ${{ steps.version.outputs.wanted }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "wanted=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "wanted=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.wanted == 'true'
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            flags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.targets }}
+      - run: cargo test --locked
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg
+          ffmpeg -v error -f lavfi -i testsrc=duration=12:size=640x360:rate=10 -pix_fmt yuv420p "$RUNNER_TEMP/clip.mp4"
+          THINKINGCODE_TEST_VIDEO="$RUNNER_TEMP/clip.mp4" cargo test --locked video_frames -- --ignored --nocapture
+      - run: |
+          mkdir dist
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+            arch=${target%%-*}
+            case "$target" in
+              *linux*) cp "target/$target/release/thinkingcode" "dist/thinkingcode-linux-$arch" ;;
+              *apple*) cp "target/$target/release/thinkingcode" "dist/thinkingcode-macos-$arch" ;;
+              *windows*) cp "target/$target/release/thinkingcode.exe" "dist/thinkingcode-windows-$arch.exe" ;;
+            esac
+          done
+          first=$(ls dist/* | head -1)
+          test "$("$first" --version | tr -d '\r')" = "thinkingcode ${{ needs.plan.outputs.version }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.plan.outputs.version }}
+        run: |
+          ls -l dist
+          test "$(ls dist | wc -l)" = 4
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --notes ""
