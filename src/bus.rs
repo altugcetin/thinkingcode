@@ -125,6 +125,7 @@ pub enum AppMsg {
         loaded: crate::attach::Loaded,
     },
     CopyFailed(String),
+    Git(Vec<(String, Option<crate::git::Info>)>),
     Update {
         status: crate::update::Status,
         asked: bool,

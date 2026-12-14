@@ -249,6 +249,34 @@ impl Stats {
         self.models.entry(model.to_string()).or_default().add(spend);
     }
 
+    pub fn raise(&mut self, other: &Stats) -> bool {
+        let before = self.total();
+        self.models
+            .retain(|m, s| s.priced || s.cost > 0.0 || !m.starts_with("claude"));
+        for (model, s) in &other.models {
+            let mine = self.models.entry(model.clone()).or_default();
+            if s.cost > mine.cost || (s.cost == mine.cost && s.tokens() > mine.tokens()) {
+                *mine = s.clone();
+            }
+        }
+        let after = self.total();
+        after.cost != before.cost || after.tokens() != before.tokens()
+    }
+
+    pub fn reprice(&mut self) -> bool {
+        let mut changed = false;
+        for (model, s) in &mut self.models {
+            if let Some(floor) = crate::pricing::claude_floor(model, s)
+                && s.cost < floor * 0.9
+            {
+                s.cost = floor;
+                s.priced = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn total(&self) -> Spend {
         let mut t = Spend::default();
         for s in self.models.values() {
@@ -266,6 +294,16 @@ pub fn fmt_tokens(n: u64) -> String {
         1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
         1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
         _ => format!("{:.2}B", n as f64 / 1e9),
+    }
+}
+
+pub fn fmt_window(n: u64) -> String {
+    if n > 0 && n.is_multiple_of(1_000_000) {
+        format!("{}M", n / 1_000_000)
+    } else if n > 0 && n.is_multiple_of(1_000) {
+        format!("{}k", n / 1_000)
+    } else {
+        fmt_tokens(n)
     }
 }
 

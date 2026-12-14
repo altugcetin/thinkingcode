@@ -3,6 +3,7 @@ mod app;
 mod attach;
 mod bus;
 mod clipboard;
+mod git;
 mod harness;
 mod import;
 mod mcp;

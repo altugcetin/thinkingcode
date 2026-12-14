@@ -429,6 +429,11 @@ pub struct App {
     pub restart: bool,
     pub update: Option<Status>,
     installed: Option<String>,
+    pub git: HashMap<String, Option<crate::git::Info>>,
+    git_next: Instant,
+    git_busy: Option<Instant>,
+    pub usage_scroll: Smooth,
+    pub usage_max: std::cell::Cell<(f32, f32)>,
     update_checked: Instant,
 }
 
@@ -758,6 +763,11 @@ impl App {
             restart: false,
             update: None,
             installed: None,
+            git: HashMap::new(),
+            git_next: Instant::now(),
+            git_busy: None,
+            usage_scroll: Smooth::new(0.0),
+            usage_max: std::cell::Cell::new((0.0, 1.0)),
             update_checked: Instant::now(),
         };
         app.sync_cursor();
@@ -790,8 +800,13 @@ impl App {
                         .max_by_key(|t| t.updated)
                         .map(|t| t.id.clone())
                 });
-                if let Some(t) = latest {
-                    app.open_thread(&t);
+                match latest {
+                    Some(t) => app.open_thread(&t),
+                    None => {
+                        if let Some(p) = app.panes.first_mut() {
+                            p.project = Some(pid.clone());
+                        }
+                    }
                 }
             }
             app.cursor = app
@@ -808,7 +823,8 @@ impl App {
     }
 
     fn import_snapshot(&mut self) -> crate::import::Snapshot {
-        if self.store.imports.version < crate::import::IMPORT_VERSION {
+        let migrate = self.store.imports.version < crate::import::IMPORT_VERSION;
+        if migrate {
             for e in self.store.imports.entries.values_mut() {
                 e.stamp.clear();
             }
@@ -833,6 +849,23 @@ impl App {
                 skip.insert(b.native_id.clone());
             }
         }
+        if migrate {
+            let held: Vec<String> = self
+                .store
+                .imports
+                .entries
+                .iter()
+                .filter(|(k, _)| k.split_once(':').is_some_and(|(_, id)| skip.contains(id)))
+                .map(|(_, e)| e.thread.clone())
+                .collect();
+            for tid in held {
+                if let Some(th) = self.store.threads.get_mut(&tid)
+                    && th.stats.reprice()
+                {
+                    self.store.save_thread(&tid);
+                }
+            }
+        }
         crate::import::Snapshot {
             stamps: self
                 .store
@@ -848,6 +881,7 @@ impl App {
     fn merge_imports(&mut self, items: Vec<crate::import::Imported>) {
         let mut added = 0;
         let mut refreshed = 0;
+        let pointed = self.side_items().get(self.cursor).cloned();
         let cwd = std::env::current_dir()
             .ok()
             .and_then(|c| crate::platform::real_path(&c).ok());
@@ -892,11 +926,7 @@ impl App {
                     let in_sync = th.bindings.iter().any(|b| {
                         b.harness == imp.harness && b.native_id == imp.native_id && b.synced == len
                     });
-                    if imp.stats.total().cost >= th.stats.total().cost
-                        && imp.stats.total().tokens() >= th.stats.total().tokens()
-                    {
-                        th.stats = imp.stats.clone();
-                    }
+                    let repriced = th.stats.raise(&imp.stats);
                     if in_sync {
                         th.messages = imp.messages.clone();
                         th.updated = th.updated.max(imp.updated);
@@ -907,9 +937,14 @@ impl App {
                             .filter(|b| b.native_id == imp.native_id)
                         {
                             b.synced = synced;
+                            if imp.context > 0 {
+                                b.context = imp.context;
+                            }
                         }
                         self.store.save_thread(&tid);
                         refreshed += 1;
+                    } else if repriced {
+                        self.store.save_thread(&tid);
                     }
                     record(&mut self.store, tid);
                 }
@@ -971,6 +1006,9 @@ impl App {
                 }
             }
         }
+        if let Some(at) = pointed.and_then(|p| self.side_items().iter().position(|i| *i == p)) {
+            self.cursor = at;
+        }
         self.store.save_imports();
         self.store.save_state();
         if refreshed > 0 {
@@ -1022,6 +1060,51 @@ impl App {
         if matches!(status, Status::Installed(_) | Status::Available { .. }) {
             self.update = Some(status);
         }
+    }
+
+    pub fn pane_repo(&self, pane: u64, thread: Option<&String>) -> Option<String> {
+        thread
+            .and_then(|t| self.store.threads.get(t))
+            .map(|t| t.project.clone())
+            .or_else(|| self.pane(pane).and_then(|p| p.project.clone()))
+            .or_else(|| {
+                (pane == self.focused)
+                    .then(|| self.selected_project())
+                    .flatten()
+            })
+    }
+
+    fn watch_git(&mut self) {
+        if self.git_busy.is_some() {
+            return;
+        }
+        let shown: Vec<(String, PathBuf)> = self
+            .panes
+            .iter()
+            .filter_map(|p| {
+                let thread = if p.id == self.focused {
+                    self.current.as_ref()
+                } else {
+                    p.thread.as_ref()
+                };
+                let id = self.pane_repo(p.id, thread)?;
+                let path = self.store.project(&id)?.path.clone();
+                Some((id, path))
+            })
+            .collect();
+        let due = Instant::now() >= self.git_next;
+        if !due && shown.iter().all(|(id, _)| self.git.contains_key(id)) {
+            return;
+        }
+        self.git_busy = Some(Instant::now());
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let list = shown
+                .into_iter()
+                .map(|(id, path)| (id, crate::git::read(&path)))
+                .collect();
+            let _ = bus.send(AppMsg::Git(list));
+        });
     }
 
     pub fn startup(&mut self) {
@@ -1535,6 +1618,11 @@ impl App {
         match msg {
             AppMsg::Attached { pane, loaded } => self.on_attached(pane, loaded),
             AppMsg::Update { status, asked } => self.on_update(status, asked),
+            AppMsg::Git(list) => {
+                let took = self.git_busy.take().map_or(Duration::ZERO, |t| t.elapsed());
+                self.git_next = Instant::now() + (took * 10).max(Duration::from_secs(3));
+                self.git.extend(list);
+            }
             AppMsg::CopyFailed(text) => {
                 self.osc52 = Some(text);
             }
@@ -1590,6 +1678,10 @@ impl App {
         self.last_tick = now;
         let mut moving = false;
         moving |= self.sidebar_w.active();
+        if !cfg!(test) {
+            self.watch_git();
+        }
+        moving |= self.usage_scroll.step(dt, 18.0);
         for s in self.scrolls.values_mut() {
             moving |= s.offset.step(dt, 15.0);
         }
@@ -1725,6 +1817,12 @@ impl App {
                         {
                             self.scroll_pane(id, if up { 3.0 } else { -3.0 });
                         }
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        if matches!(self.overlay, Some(Overlay::Usage)) =>
+                    {
+                        let up = matches!(m.kind, MouseEventKind::ScrollUp);
+                        self.scroll_usage(if up { -3.0 } else { 3.0 });
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
                         if let Some(s) = self.selection.as_mut().filter(|s| s.dragging) {
@@ -1956,6 +2054,11 @@ impl App {
         };
         self.scroll_pane(pane, delta);
         true
+    }
+
+    fn scroll_usage(&mut self, delta: f32) {
+        let (max, _) = self.usage_max.get();
+        self.usage_scroll.target = (self.usage_scroll.target + delta).clamp(0.0, max);
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
@@ -2583,6 +2686,7 @@ impl App {
                 if self.last_usage.elapsed() > Duration::from_secs(20) {
                     self.refresh_usage();
                 }
+                self.usage_scroll = Smooth::new(0.0);
                 self.open(Overlay::Usage);
             }
             "attach" => {
@@ -2776,7 +2880,21 @@ impl App {
             return;
         };
         let keep = match &mut o {
-            Overlay::Usage => !matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')),
+            Overlay::Usage => {
+                let (max, page) = self.usage_max.get();
+                match k.code {
+                    KeyCode::Down | KeyCode::Char('j') => self.scroll_usage(2.0),
+                    KeyCode::Up | KeyCode::Char('k') => self.scroll_usage(-2.0),
+                    KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Tab => {
+                        self.scroll_usage(page)
+                    }
+                    KeyCode::PageUp | KeyCode::BackTab => self.scroll_usage(-page),
+                    KeyCode::End => self.scroll_usage(max),
+                    KeyCode::Home => self.scroll_usage(-max),
+                    _ => {}
+                }
+                !matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
+            }
             Overlay::Help => !matches!(
                 k.code,
                 KeyCode::Esc
@@ -3156,20 +3274,40 @@ impl App {
             .filter(|c| *c > 0)
             .or(latest.map(|b| b.context))
             .filter(|c| *c > 0)?;
-        let limit = match th.target.harness {
-            Harness::Claude => 300_000,
-            Harness::Codex => {
-                let window = self
-                    .runs
-                    .get(tid)
-                    .map(|r| r.window)
-                    .filter(|w| *w > 0)
-                    .or(latest.map(|b| b.window).filter(|w| *w > 0))
-                    .unwrap_or(258_400);
-                window * 7 / 10
-            }
+        let h = th.target.harness;
+        let seen = self
+            .runs
+            .get(tid)
+            .filter(|r| r.harness == h)
+            .map(|r| r.window)
+            .filter(|w| *w > 0)
+            .or(latest.filter(|b| b.harness == h).map(|b| b.window))
+            .unwrap_or(0);
+        Some((tokens, self.window(tid, h, seen)))
+    }
+
+    fn window(&self, tid: &str, h: Harness, seen: u64) -> u64 {
+        if h == Harness::Codex {
+            return if seen > 0 { seen } else { 258_400 };
+        }
+        let Some(th) = self.store.threads.get(tid) else {
+            return 1_000_000;
         };
-        Some((tokens, limit))
+        let same = th
+            .last_origin()
+            .is_some_and(|o| o.harness == h && o.model == th.target.model);
+        if seen > 0 && same {
+            seen
+        } else {
+            crate::pricing::claude_window(&self.model_label(h, &th.target.model))
+        }
+    }
+
+    pub fn pack_at(h: Harness, window: u64) -> u64 {
+        match h {
+            Harness::Claude => window * 8 / 10,
+            Harness::Codex => window * 7 / 10,
+        }
     }
 
     pub fn account_label(&self, thread: Option<&str>, target: &Target) -> String {
@@ -3963,6 +4101,7 @@ impl App {
                 } else {
                     repack.unwrap_or(Pack::LIGHT)
                 };
+                let ceiling = (self.window(tid, Harness::Claude, 0) * 6 / 10).min(330_000);
                 let (session, resume, transferred) = match reuse {
                     Some(b) => (b.native_id, true, false),
                     None if prior.is_empty() => (new_id(), false, false),
@@ -3981,7 +4120,7 @@ impl App {
                         ))
                         .map(|m| m.len().saturating_sub(stats.images as u64))
                         .unwrap_or(0);
-                        if pack != Pack::OFF && pack != Pack::MAX && size / 3 > 330_000 {
+                        if pack != Pack::OFF && pack != Pack::MAX && size / 3 > ceiling {
                             let _ = std::fs::remove_file(transfer::claude_session_path(
                                 &acct.home,
                                 &project.path,
@@ -4234,12 +4373,10 @@ impl App {
         if self.repack_next.contains(tid) {
             return Some(Pack::DEEP);
         }
-        let (hot, cold_after) = match h {
-            Harness::Claude => (300_000u64, 3_600i64),
-            Harness::Codex => (
-                (if b.window > 0 { b.window } else { 258_400 }) * 7 / 10,
-                1_800i64,
-            ),
+        let hot = App::pack_at(h, self.window(tid, h, b.window));
+        let cold_after = match h {
+            Harness::Claude => 3_600i64,
+            Harness::Codex => 1_800i64,
         };
         if b.context >= hot {
             return Some(Pack::DEEP);
@@ -4365,7 +4502,9 @@ impl App {
                 }
             }
             HarnessEvent::Context { tokens, window } => {
-                run.context = tokens;
+                if tokens > 0 {
+                    run.context = tokens;
+                }
                 if let Some(w) = window {
                     run.window = w;
                 }
@@ -4620,6 +4759,7 @@ impl App {
             }
             th.updated = now();
         }
+        self.git_next = Instant::now();
         if interrupted {
             self.notice(tid, "■ stopped".into(), false);
         } else if let Some(e) = error {
@@ -5899,23 +6039,197 @@ mod palette {
         ];
         app.accounts[2].asleep = true;
         app.accounts[1].usage.blocked_until = Some(now() + 600);
+        let tid = app.current.clone().unwrap();
+        let spend = crate::model::Spend {
+            input: 1_000,
+            cost: 2.5,
+            priced: true,
+            ..Default::default()
+        };
+        let th = app.store.threads.get_mut(&tid).unwrap();
+        th.stats.add("claude-opus-5-5", &spend);
+        th.target.harness = Harness::Claude;
+        th.target.account = "claude:work".into();
+        th.bindings.push(crate::model::Binding {
+            harness: Harness::Claude,
+            account: "claude:work".into(),
+            native_id: "n".into(),
+            synced: 0,
+            context: 91_800,
+            window: 0,
+            used_at: now(),
+        });
         app.overlay = Some(Overlay::Usage);
         for (w, h) in [(150, 44), (100, 34), (84, 24)] {
-            let view = shot(&mut app, w, h);
-            println!("{view}");
-            let row = |text: &str| view.lines().find(|l| l.contains(text)).unwrap();
-            let claude = row("Claude · 3 accounts");
-            assert!(claude.contains("60%"), "{w}");
-            assert!(claude.contains("2h 01m"), "{w}");
-            assert!(claude.contains("3d 4h"), "{w}");
-            assert_eq!(claude.contains("2/3 ready"), w > 84, "{w}");
-            assert!(row("OpenAI · 1 account").contains("10%"), "{w}");
-            assert!(row("work").contains("100%"), "{w}");
+            app.usage_scroll = Smooth::new(0.0);
+            let mut seen = String::new();
+            let first = shot(&mut app, w, h);
+            println!("{first}");
+            for late in ["MODELS", "MOST EXPENSIVE", "ALL CHATS"] {
+                assert!(!first.contains(late), "{w} {late}");
+            }
+            let at = |text: &str| first.lines().position(|l| l.contains(text));
+            assert!(at("This chat  ·") < at("Claude  3 accounts"), "{w}");
+            assert!(at("This chat  ·").is_some(), "{w}");
+            assert!(first.contains("Claude work"), "{w}");
+            assert!(first.contains("limit hit"), "{w}");
+            assert!(first.contains("of 1M"), "{w}");
+            for _ in 0..12 {
+                seen.push_str(&shot(&mut app, w, h));
+                app.handle(AppMsg::Term(Event::Key(KeyEvent::new(
+                    KeyCode::PageDown,
+                    KeyModifiers::NONE,
+                ))));
+                app.usage_scroll = Smooth::new(app.usage_scroll.target);
+            }
+            let row = |text: &str| seen.lines().find(|l| l.contains(text)).unwrap();
+            assert!(row("Claude  3 accounts").contains("2 of 3 ready"), "{w}");
+            let all = row("all together");
+            assert!(all.contains("60%"), "{w}");
+            assert!(all.contains("2h 01m"), "{w}");
+            assert!(all.contains("3d 4h"), "{w}");
+            assert!(row("OpenAI  1 account").contains("1 of 1 ready"), "{w}");
             assert!(row("side").contains("idle account"), "{w}");
+            for late in ["MODELS", "MOST EXPENSIVE", "ALL CHATS", "$2.50"] {
+                assert!(seen.contains(late), "{w} {late}");
+            }
+            assert!(matches!(app.overlay, Some(Overlay::Usage)), "{w}");
         }
         app.update = Some(Status::Installed("9.9.9".into()));
         app.overlay = None;
         assert!(shot(&mut app, 150, 44).contains("↑ 9.9.9 ready · /restart"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_context_label_is_never_cut_in_narrow_windows() {
+        let (mut app, root) = with_reply("hello");
+        let tid = app.current.clone().unwrap();
+        app.split_pane(None, Some(true));
+        app.overlay = None;
+        let first = app.panes[0].id;
+        app.focus_pane(first);
+        let th = app.store.threads.get_mut(&tid).unwrap();
+        th.target.harness = Harness::Claude;
+        th.target.account = "claude:work".into();
+        th.bindings.push(crate::model::Binding {
+            harness: Harness::Claude,
+            account: "claude:work".into(),
+            native_id: "n".into(),
+            synced: 0,
+            context: 91_800,
+            window: 0,
+            used_at: now(),
+        });
+        let mut seen = 0;
+        for w in 1..60 {
+            let th = app.store.threads.get_mut(&tid).unwrap();
+            th.target.account = format!("claude:{}", "a".repeat(w));
+            let view = shot(&mut app, 150, 40);
+            for line in view.lines().filter(|l| l.contains(" · ctx ")) {
+                let label = line.split(" · ctx ").nth(1).unwrap();
+                let label = label.split(' ').next().unwrap();
+                assert!(label.ends_with(['M', '%']), "{w}: {line}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 3, "{seen}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn importing_chats_keeps_the_selected_project() {
+        let (mut app, root) = app();
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let pid = app.store.add_project(&work.display().to_string()).unwrap();
+        app.current = None;
+        app.panes[0].thread = None;
+        app.panes[0].project = Some(pid.clone());
+        app.cursor = app
+            .side_items()
+            .iter()
+            .position(|i| *i == SideItem::Project(pid.clone()))
+            .unwrap();
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        app.merge_imports(vec![crate::import::Imported {
+            key: "claude:n1".into(),
+            stamp: "1".into(),
+            harness: Harness::Claude,
+            account: "claude:default".into(),
+            native_id: "n1".into(),
+            cwd: other,
+            title: "old chat".into(),
+            model: None,
+            created: now(),
+            updated: now() + 1_000,
+            messages: vec![Message::user("hi".into())],
+            stats: Default::default(),
+            context: 5_000,
+        }]);
+        assert!(app.store.threads.values().any(|t| t.title == "old chat"));
+        assert_eq!(
+            app.side_items().get(app.cursor),
+            Some(&SideItem::Project(pid.clone()))
+        );
+        assert_eq!(app.selected_project(), Some(pid));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn context_shows_the_window_of_the_chosen_model() {
+        let (mut app, root) = with_reply("hello");
+        let tid = app.current.clone().unwrap();
+        let th = app.store.threads.get_mut(&tid).unwrap();
+        th.target.harness = Harness::Claude;
+        th.bindings.push(crate::model::Binding {
+            harness: Harness::Claude,
+            account: "claude:work".into(),
+            native_id: "n".into(),
+            synced: 0,
+            context: 91_800,
+            window: 0,
+            used_at: now(),
+        });
+        for (model, want) in [
+            ("claude-opus-5-5", 1_000_000),
+            ("claude-opus-4-6", 200_000),
+            ("claude-haiku-5-5", 1_000_000),
+        ] {
+            app.store.threads.get_mut(&tid).unwrap().target.model = model.into();
+            assert_eq!(app.context_info(&tid).unwrap().1, want, "{model}");
+        }
+        assert_eq!(App::pack_at(Harness::Claude, 1_000_000), 800_000);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_state_is_shown_for_the_project_folder() {
+        let (mut app, root) = with_reply("hello");
+        let tid = app.current.clone().unwrap();
+        let pid = app.store.threads[&tid].project.clone();
+        app.git.insert(pid.clone(), None);
+        assert!(!shot(&mut app, 170, 44).contains("octo/app"));
+        let info = crate::git::Info {
+            repo: "octo/app".into(),
+            branch: "main".into(),
+            upstream: true,
+            ahead: 2,
+            modified: 3,
+            untracked: 1,
+            ..Default::default()
+        };
+        app.handle(AppMsg::Git(vec![(pid, Some(info))]));
+        let wide = shot(&mut app, 170, 44);
+        println!("{wide}");
+        assert!(wide.contains("octo/app · main · 3 modified · 1 new · ↑2"));
+        let small = shot(&mut app, 78, 30);
+        assert!(small.contains("main · 4 changed · ↑2"), "{small}");
+        app.split_pane(Some(tid), Some(false));
+        let two = shot(&mut app, 200, 44);
+        println!("{two}");
+        assert!(two.contains("octo/app · main · 4 changed · ↑2 ─╯"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6152,7 +6466,12 @@ mod palette {
             "sıcak ve küçük: aynen sürer"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(320_000, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(420_000, 10, 0), Harness::Claude),
+            None,
+            "1M pencerede 420k rahat sığar"
+        );
+        assert_eq!(
+            app.repack_mode(&tid, &b(810_000, 10, 0), Harness::Claude),
             Some(Pack::DEEP),
             "büyük: derin paket"
         );

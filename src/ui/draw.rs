@@ -19,7 +19,7 @@ use crate::accounts::provider_usage;
 use crate::app::{
     App, CachedLines, ChatView, Focus, Overlay, PaneHit, SelectUnit, Selection, SideItem,
 };
-use crate::model::{AUTO, Harness, Permission, Spend, fmt_cost, fmt_tokens};
+use crate::model::{AUTO, Harness, Permission, Spend, fmt_cost, fmt_tokens, fmt_window};
 use crate::update::Status;
 
 pub const SIDEBAR_W: f32 = 32.0;
@@ -478,6 +478,7 @@ fn composer_meta(
     focused: bool,
     multi: bool,
     accent: Rgb,
+    room: usize,
 ) -> Vec<Span<'static>> {
     let target = thread
         .and_then(|t| app.store.threads.get(t))
@@ -519,10 +520,16 @@ fn composer_meta(
     };
     spans.push(Span::styled(format!(" · {account}"), soft));
     if multi && let Some((tokens, limit)) = thread.and_then(|t| app.context_info(t)) {
-        spans.push(Span::styled(
-            format!(" · ctx {}/{}", fmt_tokens(tokens), fmt_tokens(limit)),
-            soft,
-        ));
+        let left = room.saturating_sub(row_width(&spans));
+        let fitting = [
+            format!(" · ctx {}/{}", fmt_tokens(tokens), fmt_window(limit)),
+            format!(" · ctx {}%", tokens * 100 / limit.max(1)),
+        ]
+        .into_iter()
+        .find(|s| s.width() <= left);
+        if let Some(text) = fitting {
+            spans.push(Span::styled(text, soft));
+        }
     }
     spans
 }
@@ -571,6 +578,73 @@ fn context_bar(fill: f32) -> Vec<Span<'static>> {
     ]
 }
 
+fn git_spans(info: &crate::git::Info, level: u8) -> Vec<Span<'static>> {
+    let dot = || Span::styled(" · ", theme::fg(theme::FAINT));
+    let mut out = Vec::new();
+    if level < 2 && !info.repo.is_empty() {
+        out.push(Span::styled(info.repo.clone(), theme::fg(theme::DIM)));
+        out.push(dot());
+    }
+    out.push(Span::styled(
+        truncate(&info.branch, if level < 3 { 28 } else { 14 }),
+        theme::fg(theme::TEXT),
+    ));
+    let changed = info.staged + info.modified + info.untracked;
+    if level >= 3 {
+        let (text, color) = match (info.conflicts, changed) {
+            (0, 0) => (" ✓".to_string(), theme::OK),
+            (0, n) => (format!(" ●{n}"), theme::WARN),
+            (n, _) => (format!(" ●{n}"), theme::ERR),
+        };
+        out.push(Span::styled(text, theme::fg(color)));
+        return out;
+    }
+    let mut parts: Vec<(String, Rgb)> = Vec::new();
+    if info.conflicts > 0 {
+        parts.push((format!("{} in conflict", info.conflicts), theme::ERR));
+    }
+    if info.clean() {
+        parts.push(("clean".into(), theme::OK));
+    } else if level == 0 {
+        for (n, word, color) in [
+            (info.staged, "staged", theme::OK),
+            (info.modified, "modified", theme::WARN),
+            (info.untracked, "new", theme::WARN),
+        ] {
+            if n > 0 {
+                parts.push((format!("{n} {word}"), color));
+            }
+        }
+    } else if changed > 0 {
+        parts.push((format!("{changed} changed"), theme::WARN));
+    }
+    if info.ahead > 0 {
+        parts.push((format!("↑{}", info.ahead), theme::DIM));
+    }
+    if info.behind > 0 {
+        parts.push((format!("↓{}", info.behind), theme::WARN));
+    }
+    if level == 0 && !info.upstream {
+        parts.push(("not published".into(), theme::FAINT));
+    }
+    for (text, color) in parts {
+        out.push(dot());
+        out.push(Span::styled(text, theme::fg(color)));
+    }
+    out
+}
+
+fn git_line(app: &App, pane: u64, thread: Option<&String>, room: usize) -> Vec<Span<'static>> {
+    app.pane_repo(pane, thread)
+        .and_then(|id| app.git.get(&id)?.as_ref())
+        .and_then(|info| {
+            (0..4)
+                .map(|level| git_spans(info, level))
+                .find(|s| row_width(s) <= room)
+        })
+        .unwrap_or_default()
+}
+
 fn pane_title(
     app: &App,
     thread: Option<&String>,
@@ -588,15 +662,7 @@ fn pane_title(
         }
         None => {
             let project = app
-                .pane(pane)
-                .and_then(|p| p.project.clone())
-                .or_else(|| {
-                    if pane == app.focused {
-                        app.selected_project()
-                    } else {
-                        None
-                    }
-                })
+                .pane_repo(pane, None)
                 .and_then(|p| app.store.project(&p).map(|p| p.name.clone()));
             let mut spans = Vec::new();
             if let Some(name) = project {
@@ -710,6 +776,19 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
                 }
             }
         }
+        let mut git = git_line(
+            app,
+            id,
+            thread.as_ref(),
+            (rect.width as usize).saturating_sub(8),
+        );
+        if !git.is_empty() {
+            git.insert(0, Span::raw(" "));
+            git.push(Span::raw(" "));
+            let w = row_width(&git) as u16;
+            let x = rect.right().saturating_sub(w + 2);
+            put(f.buffer_mut(), x, rect.bottom() - 1, git, w);
+        }
         let inner = Rect {
             x: rect.x + 2,
             y: rect.y + 1,
@@ -731,7 +810,6 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
         let mut head = title;
         head.truncate(3);
         let buf = f.buffer_mut();
-        put(buf, rect.x + 1, rect.y, head, rect.width.saturating_sub(30));
         let label = spend_label(&stats);
         let others = app
             .runs
@@ -748,7 +826,29 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
         if !label.is_empty() {
             right.push(Span::styled(label, theme::fg(theme::FAINT)));
         }
-        let rw: usize = right.iter().map(|s| s.content.width()).sum();
+        let width = rect.width as usize;
+        let keep = row_width(&head).min(width / 3);
+        let mut git = git_line(
+            app,
+            id,
+            thread.as_ref(),
+            width.saturating_sub(row_width(&right) + keep + 5),
+        );
+        if !git.is_empty() {
+            if !right.is_empty() {
+                git.push(Span::raw("     "));
+            }
+            git.append(&mut right);
+            right = git;
+        }
+        let rw = row_width(&right);
+        put(
+            buf,
+            rect.x + 1,
+            rect.y,
+            fit(head, width.saturating_sub(rw + 3)),
+            rect.width.saturating_sub(rw as u16 + 3),
+        );
         put(
             buf,
             rect.right().saturating_sub(rw as u16),
@@ -811,7 +911,14 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
     } else {
         &app.pane(id).unwrap().editor
     };
-    let meta = composer_meta(app, thread.as_ref(), is_focused, multi, accent);
+    let meta = composer_meta(
+        app,
+        thread.as_ref(),
+        is_focused,
+        multi,
+        accent,
+        (input_rect.width as usize).saturating_sub(if running && multi { 15 } else { 5 }),
+    );
     draw_composer(
         f,
         editor,
@@ -1448,7 +1555,7 @@ fn status_spans(app: &App, accent: Rgb, t: f32, trim: u8) -> Vec<Span<'static>> 
         let fill = tokens as f32 / limit.max(1) as f32;
         let color = if fill < 0.6 {
             theme::DIM
-        } else if fill < 1.0 {
+        } else if fill < 0.85 {
             theme::WARN
         } else {
             theme::ERR
@@ -1459,7 +1566,7 @@ fn status_spans(app: &App, accent: Rgb, t: f32, trim: u8) -> Vec<Span<'static>> 
             spans.push(Span::raw(" "));
         }
         let label = if trim < 2 {
-            format!("{}/{}", fmt_tokens(tokens), fmt_tokens(limit))
+            format!("{}/{}", fmt_tokens(tokens), fmt_window(limit))
         } else {
             format!("{:.0}%", fill * 100.0)
         };
@@ -1717,113 +1824,328 @@ fn until(reset: Option<i64>) -> String {
     }
 }
 
-fn window_spans(
-    label: &str,
+fn limit_cells(
     pct: Option<f64>,
     reset: Option<i64>,
     bar_w: usize,
     strong: bool,
 ) -> Vec<Span<'static>> {
-    let mut out = vec![Span::styled(
-        format!("{label} "),
-        theme::fg(if strong { theme::DIM } else { theme::FAINT }),
-    )];
-    match pct {
-        Some(v) => {
-            let v = v as f32;
-            let color = theme::usage_color(v);
-            out.extend(bar(v, bar_w));
-            out.push(Span::styled(
-                format!(" {v:>3.0}%"),
-                if strong {
-                    theme::bold(color)
-                } else {
-                    theme::fg(color)
-                },
+    let Some(v) = pct.map(|v| v as f32) else {
+        return vec![
+            Span::styled("━".repeat(bar_w), theme::fg(theme::BORDER)),
+            Span::styled(pad_to("   —", 19), theme::fg(theme::FAINT)),
+        ];
+    };
+    let color = theme::usage_color(v);
+    let mut out = bar(v, bar_w);
+    out.push(Span::styled(
+        format!(" {v:>3.0}%"),
+        if strong {
+            theme::bold(color)
+        } else {
+            theme::fg(color)
+        },
+    ));
+    let left = until(reset.filter(|_| v > 0.0));
+    let shown = if left.is_empty() {
+        String::new()
+    } else {
+        format!("  ↻ {left}")
+    };
+    out.push(Span::styled(pad_to(&shown, 14), theme::fg(theme::FAINT)));
+    out
+}
+
+type Row = Vec<Span<'static>>;
+
+fn row_width(row: &Row) -> usize {
+    row.iter().map(|s| s.content.width()).sum()
+}
+
+fn fit(row: Row, width: usize) -> Row {
+    let mut out = Vec::new();
+    let mut used = 0;
+    for s in row {
+        let w = s.content.width();
+        if used + w > width {
+            if used < width {
+                out.push(Span::styled(truncate(&s.content, width - used), s.style));
+                used = row_width(&out);
+            }
+            break;
+        }
+        used += w;
+        out.push(s);
+    }
+    out.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    out
+}
+
+fn card(title: Row, note: Row, rows: Vec<Row>, width: usize, edge: Rgb) -> Vec<Row> {
+    let line = theme::fg(edge);
+    let room = width.saturating_sub(4);
+    let note = if row_width(&title) + row_width(&note) + 4 > room {
+        Vec::new()
+    } else {
+        note
+    };
+    let taken = row_width(&title) + row_width(&note);
+    let gap = room.saturating_sub(taken + if note.is_empty() { 2 } else { 4 });
+    let mut head = vec![Span::styled("╭─ ", line)];
+    head.extend(title);
+    head.push(Span::raw(" "));
+    head.push(Span::styled("─".repeat(gap), line));
+    if !note.is_empty() {
+        head.push(Span::raw(" "));
+        head.extend(note);
+        head.push(Span::raw(" "));
+    }
+    let mut head = fit(head, width.saturating_sub(2));
+    head.push(Span::styled("─╮", line));
+    let mut out = vec![head];
+    for row in rows {
+        let mut body = vec![Span::styled("│ ", line)];
+        body.extend(fit(row, room));
+        body.push(Span::styled(" │", line));
+        out.push(body);
+    }
+    out.push(vec![Span::styled(
+        format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+        line,
+    )]);
+    out
+}
+
+fn vendor(h: Harness) -> &'static str {
+    match h {
+        Harness::Claude => "Claude",
+        Harness::Codex => "OpenAI",
+    }
+}
+
+fn chat_card(app: &App, width: usize, accent: Rgb) -> Vec<Row> {
+    let target = app.target();
+    let h = target.harness;
+    let dim = theme::fg(theme::DIM);
+    let faint = theme::fg(theme::FAINT);
+    let room = width.saturating_sub(4);
+    let account = app
+        .predicted_account()
+        .and_then(|id| app.accounts.iter().find(|a| a.id == id));
+    let mut title = vec![
+        Span::styled("This chat", theme::bold(theme::FG)),
+        Span::styled("  ·  ", faint),
+        logo(h),
+        Span::raw(" "),
+    ];
+    let mut rows = Vec::new();
+    match account {
+        Some(a) => {
+            title.push(Span::styled(
+                format!("{} {}", vendor(h), a.name),
+                theme::bold(accent),
             ));
-            let left = until(reset.filter(|_| v > 0.0));
-            let shown = if left.is_empty() {
-                String::new()
+            let mut note = a.plan.clone().unwrap_or_default();
+            if target.account == AUTO {
+                note.push_str(if note.is_empty() { "auto" } else { " · auto" });
+            }
+            if !note.is_empty() {
+                title.push(Span::styled(format!("  {note}"), dim));
+            }
+            let u = &a.usage;
+            if a.asleep && u.fetched.is_none() {
+                rows.push(vec![Span::styled(
+                    "idle account · limits show after its next message",
+                    faint,
+                )]);
             } else {
-                format!(" ↻ {left}")
-            };
-            out.push(Span::styled(pad_to(&shown, 13), theme::fg(theme::FAINT)));
+                let bar_w = room.saturating_sub(15 + 11 + 20).clamp(6, 60);
+                for (label, pct, reset) in [
+                    ("5-hour limit", u.five_now(), u.five_reset),
+                    ("Weekly limit", u.week_now(), u.week_reset),
+                ] {
+                    let mut row = vec![Span::styled(pad_to(label, 15), theme::fg(theme::TEXT))];
+                    match pct {
+                        Some(v) => {
+                            let v = v as f32;
+                            row.extend(bar(v, bar_w));
+                            row.push(Span::styled(
+                                format!(" {v:>3.0}% used"),
+                                theme::bold(theme::usage_color(v)),
+                            ));
+                            let left = until(reset.filter(|_| v > 0.0));
+                            if !left.is_empty() {
+                                row.push(Span::styled(format!("   resets in {left}"), dim));
+                            }
+                        }
+                        None => {
+                            row.push(Span::styled("━".repeat(bar_w), theme::fg(theme::BORDER)));
+                            row.push(Span::styled("   unknown", faint));
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
         }
         None => {
-            out.push(Span::styled("━".repeat(bar_w), theme::fg(theme::BORDER)));
-            out.push(Span::styled(pad_to("   —", 18), theme::fg(theme::FAINT)));
+            title.push(Span::styled(vendor(h), theme::bold(accent)));
+            rows.push(vec![Span::styled(
+                "no account is available right now",
+                theme::fg(theme::ERR),
+            )]);
+        }
+    }
+    let spent = app.thread().map(|t| t.stats.total()).unwrap_or_default();
+    let mut row = vec![Span::styled(pad_to("Context", 15), theme::fg(theme::TEXT))];
+    match app.current.as_ref().and_then(|t| app.context_info(t)) {
+        Some((tokens, window)) => row.push(Span::styled(
+            format!("{} of {}", fmt_tokens(tokens), fmt_window(window)),
+            theme::fg(theme::FG),
+        )),
+        None => row.push(Span::styled(
+            if app.thread().is_some_and(|t| !t.messages.is_empty()) {
+                "counted after the next message"
+            } else {
+                "empty"
+            },
+            faint,
+        )),
+    }
+    if spent.tokens() > 0 {
+        row.push(Span::styled("   ·   spent ", dim));
+        row.push(Span::styled(
+            format!("{} tokens", fmt_tokens(spent.tokens())),
+            theme::fg(theme::FG),
+        ));
+        if spent.cost > 0.0 {
+            row.push(Span::styled(
+                format!(" ≈ {}", fmt_cost(spent.cost)),
+                theme::bold(accent),
+            ));
+        }
+    }
+    rows.push(row);
+    let blocked = account.is_some_and(|a| a.usage.blocked());
+    let state = match account {
+        Some(_) if blocked => vec![Span::styled("limit hit", theme::bold(theme::ERR))],
+        Some(_) => vec![Span::styled("ready", theme::fg(theme::OK))],
+        None => Vec::new(),
+    };
+    card(
+        title,
+        state,
+        rows,
+        width,
+        theme::lerp(accent, theme::BG, 0.25),
+    )
+}
+
+fn provider_card(app: &App, h: Harness, width: usize) -> Vec<Row> {
+    let threshold = app.store.state.settings.limit_threshold;
+    let p = provider_usage(&app.accounts, h, threshold);
+    if p.accounts == 0 {
+        return Vec::new();
+    }
+    let room = width.saturating_sub(4);
+    let plan_w = if room >= 72 { 7 } else { 0 };
+    let name_w = 16;
+    let bar_w = (room.saturating_sub(2 + name_w + plan_w + 2 * 19 + 9) / 2).clamp(4, 16);
+    let here = app.predicted_account();
+    let cell = |text: &str, w: usize| {
+        if w == 0 {
+            String::new()
+        } else {
+            pad_to(text, w)
+        }
+    };
+    let faint = theme::fg(theme::FAINT);
+    let mut rows = vec![vec![
+        Span::raw("  "),
+        Span::styled(pad_to("account", name_w), faint),
+        Span::styled(cell("plan", plan_w), faint),
+        Span::styled(pad_to("5-hour", bar_w + 19), faint),
+        Span::styled(pad_to("weekly", bar_w + 19), faint),
+    ]];
+    for a in app
+        .accounts
+        .iter()
+        .filter(|a| a.harness == h && a.logged_in)
+    {
+        let mine = here.as_deref() == Some(a.id.as_str());
+        let mut row = vec![
+            Span::styled(if mine { "● " } else { "  " }, theme::fg(theme::accent(h))),
+            Span::styled(
+                pad_to(&truncate(&a.name, name_w - 1), name_w),
+                if mine {
+                    theme::bold(theme::FG)
+                } else {
+                    theme::fg(theme::TEXT)
+                },
+            ),
+            Span::styled(cell(a.plan.as_deref().unwrap_or(""), plan_w), faint),
+        ];
+        let u = &a.usage;
+        if a.asleep && u.fetched.is_none() {
+            row.push(Span::styled(
+                "idle account · limits show after its next message",
+                faint,
+            ));
+        } else {
+            row.extend(limit_cells(u.five_now(), u.five_reset, bar_w, false));
+            row.extend(limit_cells(u.week_now(), u.week_reset, bar_w, false));
+            if u.blocked() {
+                row.push(Span::styled("limit hit", theme::fg(theme::ERR)));
+            }
+        }
+        rows.push(row);
+    }
+    if p.accounts > 1 {
+        let mut all = vec![
+            Span::raw("  "),
+            Span::styled(
+                pad_to("all together", name_w + plan_w),
+                theme::bold(theme::FG),
+            ),
+        ];
+        all.extend(limit_cells(p.five, p.five_reset, bar_w, true));
+        all.extend(limit_cells(p.week, p.week_reset, bar_w, true));
+        rows.push(vec![Span::styled("─".repeat(room), theme::fg(theme::RULE))]);
+        rows.push(all);
+    }
+    let title = vec![
+        logo(h),
+        Span::styled(format!(" {}", vendor(h)), theme::bold(theme::FG)),
+        Span::styled(
+            format!("  {}", plural(p.accounts, "account")),
+            theme::fg(theme::DIM),
+        ),
+    ];
+    let note = vec![Span::styled(
+        format!("{} of {} ready", p.ready, p.accounts),
+        theme::fg(if p.ready == 0 { theme::ERR } else { theme::OK }),
+    )];
+    card(
+        title,
+        note,
+        rows,
+        width,
+        theme::lerp(theme::accent(h), theme::BG, 0.55),
+    )
+}
+
+fn limit_page(app: &App, width: usize, accent: Rgb) -> Vec<Row> {
+    let mut out = chat_card(app, width, accent);
+    for h in Harness::all() {
+        let card = provider_card(app, h, width);
+        if !card.is_empty() {
+            out.push(Vec::new());
+            out.extend(card);
         }
     }
     out
 }
 
-fn limit_rows(app: &App, width: usize) -> Vec<Vec<Span<'static>>> {
-    let fixed = 24 + 2 * (3 + 5 + 13) + 9;
-    let bar_w = (width.saturating_sub(fixed) / 2).clamp(4, 14);
-    let threshold = app.store.state.settings.limit_threshold;
-    let mut rows = Vec::new();
-    for h in Harness::all() {
-        let p = provider_usage(&app.accounts, h, threshold);
-        if p.accounts == 0 {
-            continue;
-        }
-        let name = match h {
-            Harness::Claude => "Claude",
-            Harness::Codex => "OpenAI",
-        };
-        let mut head = vec![
-            logo(h),
-            Span::styled(format!(" {name}"), theme::bold(theme::FG)),
-            Span::styled(
-                pad_to(
-                    &format!(" · {}", plural(p.accounts, "account")),
-                    22 - name.len(),
-                ),
-                theme::fg(theme::DIM),
-            ),
-        ];
-        head.extend(window_spans("5h", p.five, p.five_reset, bar_w, true));
-        head.extend(window_spans("7d", p.week, p.week_reset, bar_w, true));
-        head.push(Span::styled(
-            format!("{}/{} ready", p.ready, p.accounts),
-            theme::fg(if p.ready == 0 { theme::ERR } else { theme::OK }),
-        ));
-        rows.push(head);
-        for a in app
-            .accounts
-            .iter()
-            .filter(|a| a.harness == h && a.logged_in)
-        {
-            let mut row = vec![
-                Span::raw("  "),
-                Span::styled(pad_to(&truncate(&a.name, 14), 15), theme::fg(theme::TEXT)),
-                Span::styled(
-                    pad_to(a.plan.as_deref().unwrap_or(""), 7),
-                    theme::fg(theme::FAINT),
-                ),
-            ];
-            let u = &a.usage;
-            if a.asleep && u.fetched.is_none() {
-                row.push(Span::styled(
-                    "idle account · limits show after its next message",
-                    theme::fg(theme::FAINT),
-                ));
-                rows.push(row);
-                continue;
-            }
-            row.extend(window_spans("5h", u.five_now(), u.five_reset, bar_w, false));
-            row.extend(window_spans("7d", u.week_now(), u.week_reset, bar_w, false));
-            if u.blocked() {
-                row.push(Span::styled("limit hit", theme::fg(theme::ERR)));
-            }
-            rows.push(row);
-        }
-        rows.push(Vec::new());
-    }
-    rows
-}
-
-fn usage_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, p: f32) -> Rect {
+fn spend_page(app: &App, width: usize) -> Vec<Row> {
     let mut total = Spend::default();
     let mut models: BTreeMap<String, Spend> = BTreeMap::new();
     let mut threads: Vec<(&crate::model::Thread, Spend)> = Vec::new();
@@ -1838,90 +2160,34 @@ fn usage_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, p: f32) -> R
         }
         threads.push((th, s));
     }
-    threads.sort_by(|a, b| {
-        b.1.cost
-            .partial_cmp(&a.1.cost)
+    let by_cost = |a: &Spend, b: &Spend| {
+        b.cost
+            .partial_cmp(&a.cost)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(b.1.tokens().cmp(&a.1.tokens()))
-    });
-    let mut model_rows: Vec<(String, Spend)> = models.into_iter().collect();
-    model_rows.sort_by(|a, b| {
-        b.1.cost
-            .partial_cmp(&a.1.cost)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(b.1.tokens().cmp(&a.1.tokens()))
-    });
-    let limit_count = limit_rows(app, 100).len();
-    let want = 15 + limit_count + model_rows.len().min(6) + threads.len();
-    let rect = frame_rect(
-        area,
-        104,
-        (want as u16).min(area.height.saturating_sub(4)),
-        p,
-    );
-    let inner = frame(f, rect, "Usage", accent);
-    let buf = f.buffer_mut();
-    let mut y = inner.y;
-    let line = |buf: &mut Buffer, y: &mut u16, spans: Vec<Span<'static>>| {
-        if *y < inner.bottom().saturating_sub(1) {
-            put(buf, inner.x, *y, spans, inner.width);
-        }
-        *y += 1;
+            .then(b.tokens().cmp(&a.tokens()))
     };
-    let limits = limit_rows(app, inner.width as usize);
-    if !limits.is_empty() {
-        line(
-            buf,
-            &mut y,
-            vec![Span::styled("LIMITS USED", theme::bold(theme::FAINT))],
-        );
-        for row in limits {
-            line(buf, &mut y, row);
-        }
-    }
-    let cur = app.thread().map(|t| t.stats.total()).unwrap_or_default();
+    threads.sort_by(|a, b| by_cost(&a.1, &b.1));
+    let mut models: Vec<(String, Spend)> = models.into_iter().collect();
+    models.sort_by(|a, b| by_cost(&a.1, &b.1));
+    let heading = |text: &str| vec![Span::styled(text.to_string(), theme::bold(theme::FAINT))];
+    let dim = theme::fg(theme::DIM);
     let recalls: u64 = app.store.threads.values().map(|t| t.stats.recalls).sum();
-    line(
-        buf,
-        &mut y,
+    let mut out = vec![
         vec![
-            Span::styled(pad_to("THIS CHAT", 14), theme::bold(theme::FAINT)),
+            Span::styled(pad_to("ALL CHATS", 14), theme::bold(theme::FAINT)),
             Span::styled(
-                pad_to(&format!("{} token", fmt_tokens(cur.tokens())), 18),
+                format!("{} tokens", fmt_tokens(total.tokens())),
                 theme::fg(theme::FG),
             ),
             Span::styled(
-                if cur.cost > 0.0 {
-                    format!("≈ {}", fmt_cost(cur.cost))
-                } else {
-                    "—".into()
-                },
-                theme::bold(accent),
-            ),
-        ],
-    );
-    line(
-        buf,
-        &mut y,
-        vec![
-            Span::styled(pad_to("TOTAL", 14), theme::bold(theme::FAINT)),
-            Span::styled(
-                pad_to(&format!("{} token", fmt_tokens(total.tokens())), 18),
-                theme::fg(theme::FG),
-            ),
-            Span::styled(
-                format!("≈ {}", fmt_cost(total.cost)),
+                format!("  ≈ {}", fmt_cost(total.cost)),
                 theme::bold(theme::FG),
             ),
             Span::styled(
-                format!("   {} chats", threads.len()),
+                format!("   {}", plural(threads.len(), "chat")),
                 theme::fg(theme::FAINT),
             ),
         ],
-    );
-    line(
-        buf,
-        &mut y,
         vec![
             Span::raw(" ".repeat(14)),
             Span::styled(
@@ -1932,19 +2198,14 @@ fn usage_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, p: f32) -> R
                     fmt_tokens(total.cache_read),
                     fmt_tokens(total.cache_write)
                 ),
-                theme::fg(theme::DIM),
+                dim,
             ),
         ],
-    );
-    y += 1;
-    line(
-        buf,
-        &mut y,
         vec![
             Span::raw(" ".repeat(14)),
             Span::styled(
                 format!(
-                    "lossless archive: {}  ·  recall calls: {recalls}",
+                    "lossless archive {}  ·  recall calls {recalls}",
                     app.vault_size
                         .map(|(n, b)| format!(
                             "{n} items, {}",
@@ -1952,54 +2213,37 @@ fn usage_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, p: f32) -> R
                         ))
                         .unwrap_or_else(|| "—".into())
                 ),
-                theme::fg(theme::DIM),
+                dim,
             ),
         ],
-    );
-    line(
-        buf,
-        &mut y,
-        vec![Span::styled("MODELS", theme::bold(theme::FAINT))],
-    );
-    let max_cost = model_rows
-        .first()
-        .map(|m| m.1.cost)
-        .unwrap_or(0.0)
-        .max(0.000_001);
-    for (m, s) in model_rows.iter().take(6) {
-        let h = harness_of_model(m);
-        let mut spans = vec![
-            logo(h),
+        Vec::new(),
+        heading("MODELS"),
+    ];
+    let price = |s: &Spend| {
+        if s.cost > 0.0 {
+            fmt_cost(s.cost)
+        } else if s.priced {
+            "—".into()
+        } else {
+            "no price".into()
+        }
+    };
+    let top = models.first().map_or(0.0, |m| m.1.cost).max(0.000_001);
+    for (m, s) in &models {
+        let mut row = vec![
+            logo(harness_of_model(m)),
             Span::raw(" "),
-            Span::styled(pad_to(m, 24), theme::fg(theme::TEXT)),
-            Span::styled(pad_to(&fmt_tokens(s.tokens()), 10), theme::fg(theme::DIM)),
-            Span::styled(
-                pad_to(
-                    &if s.priced || s.cost > 0.0 {
-                        fmt_cost(s.cost)
-                    } else {
-                        "no price".into()
-                    },
-                    12,
-                ),
-                theme::fg(theme::FG),
-            ),
+            Span::styled(pad_to(m, 28), theme::fg(theme::TEXT)),
+            Span::styled(pad_to(&fmt_tokens(s.tokens()), 10), dim),
+            Span::styled(pad_to(&price(s), 12), theme::fg(theme::FG)),
         ];
-        spans.extend(bar((s.cost / max_cost * 100.0) as f32, 18));
-        line(buf, &mut y, spans);
+        row.extend(bar((s.cost / top * 100.0) as f32, 18));
+        out.push(row);
     }
-    y += 1;
-    line(
-        buf,
-        &mut y,
-        vec![Span::styled(
-            "MOST EXPENSIVE CHATS",
-            theme::bold(theme::FAINT),
-        )],
-    );
-    let room = inner.bottom().saturating_sub(y + 2) as usize;
-    let title_w = (inner.width as usize).saturating_sub(30);
-    for (th, s) in threads.iter().take(room) {
+    out.push(Vec::new());
+    out.push(heading("MOST EXPENSIVE CHATS"));
+    let title_w = width.saturating_sub(24);
+    for (th, s) in &threads {
         let project = app
             .store
             .project(&th.project)
@@ -2007,47 +2251,75 @@ fn usage_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, p: f32) -> R
             .unwrap_or_default();
         let name = truncate(
             &format!("{project} / {}", th.title),
-            title_w.saturating_sub(3),
+            title_w.saturating_sub(2),
         );
-        line(
-            buf,
-            &mut y,
-            vec![
-                logo(th.target.harness),
-                Span::raw(" "),
-                Span::styled(
-                    pad_to(&name, title_w),
-                    theme::fg(if app.current.as_deref() == Some(th.id.as_str()) {
-                        theme::FG
-                    } else {
-                        theme::TEXT
-                    }),
-                ),
-                Span::styled(pad_to(&fmt_tokens(s.tokens()), 10), theme::fg(theme::DIM)),
-                Span::styled(
-                    if s.cost > 0.0 {
-                        fmt_cost(s.cost)
-                    } else {
-                        "—".into()
-                    },
-                    theme::fg(theme::FG),
-                ),
-            ],
-        );
+        let here = app.current.as_deref() == Some(th.id.as_str());
+        out.push(vec![
+            logo(th.target.harness),
+            Span::raw(" "),
+            Span::styled(
+                pad_to(&name, title_w),
+                theme::fg(if here { theme::FG } else { theme::TEXT }),
+            ),
+            Span::styled(pad_to(&fmt_tokens(s.tokens()), 10), dim),
+            Span::styled(price(s), theme::fg(theme::FG)),
+        ]);
     }
+    out
+}
+
+fn usage_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, p: f32) -> Rect {
+    const CHROME: u16 = 6;
+    let width = 108u16.min(area.width.saturating_sub(4)).saturating_sub(6) as usize;
+    let limits = limit_page(app, width, accent);
+    let rect = frame_rect(
+        area,
+        108,
+        (limits.len() as u16 + CHROME).min(area.height.saturating_sub(2)),
+        p,
+    );
+    let inner = frame(f, rect, "Usage", accent);
+    let buf = f.buffer_mut();
+    let view = inner.height.saturating_sub(2) as usize;
+    let first = limits.len().max(view);
+    let mut rows = limits;
+    rows.resize(first, Vec::new());
+    rows.extend(spend_page(app, width));
+    let max = rows.len().saturating_sub(view);
+    app.usage_max.set((max as f32, view.max(1) as f32));
+    let offset = (app.usage_scroll.current.round().max(0.0) as usize).min(max);
+    for (i, row) in rows.into_iter().skip(offset).take(view).enumerate() {
+        put(buf, inner.x, inner.y + i as u16, row, inner.width);
+    }
+    let y = inner.bottom().saturating_sub(1);
+    let hint = if offset == 0 {
+        "↓ scroll for totals, models and chats"
+    } else if offset >= max {
+        "↑ back to limits"
+    } else {
+        "↑↓ scroll"
+    };
     put(
         buf,
         inner.x,
-        inner.bottom().saturating_sub(1),
-        vec![Span::styled(
-            truncate(
-                "provider rows are averages weighted by plan size · cost = API list price",
-                inner.width as usize,
-            ),
-            theme::fg(theme::FAINT),
-        )],
+        y,
+        vec![Span::styled(hint, theme::fg(accent))],
         inner.width,
     );
+    let about = if offset + view <= first {
+        "together = average by plan size"
+    } else {
+        "cost = API list price"
+    };
+    if hint.width() + about.width() + 3 <= inner.width as usize {
+        put(
+            buf,
+            inner.right().saturating_sub(about.width() as u16),
+            y,
+            vec![Span::styled(about, theme::fg(theme::FAINT))],
+            inner.width,
+        );
+    }
     rect
 }
 

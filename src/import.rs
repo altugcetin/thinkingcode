@@ -44,7 +44,7 @@ pub struct Imported {
     pub context: u64,
 }
 
-pub const IMPORT_VERSION: u32 = 2;
+pub const IMPORT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -264,25 +264,15 @@ pub fn parse_claude(
                         last_context = total;
                     }
                 }
-                if let (Some(mid), Some(u)) = (
-                    v.pointer("/message/id").and_then(Value::as_str),
-                    v.pointer("/message/usage"),
-                ) {
-                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    usages.insert(
-                        mid.to_string(),
-                        (
-                            model.clone(),
-                            Spend {
-                                input: n("input_tokens"),
-                                output: n("output_tokens"),
-                                cache_read: n("cache_read_input_tokens"),
-                                cache_write: n("cache_creation_input_tokens"),
-                                cost: 0.0,
-                                priced: false,
-                            },
-                        ),
-                    );
+                let copied = v.get("forkedFrom").is_some_and(|f| !f.is_null());
+                if !copied
+                    && let (Some(mid), Some(u)) = (
+                        v.pointer("/message/id").and_then(Value::as_str),
+                        v.pointer("/message/usage"),
+                    )
+                {
+                    let spend = crate::pricing::claude_spend(&model, u);
+                    usages.insert(mid.to_string(), (model.clone(), spend));
                 }
                 if model == "<synthetic>" || v.get("error").is_some_and(|e| !e.is_null()) {
                     Payload::Skip
@@ -416,13 +406,13 @@ pub fn parse_claude(
         .find(|m| m.role == Role::User)
         .map(|m| m.text())
         .unwrap_or_default();
-    let stats = cost_state.unwrap_or_else(|| {
-        let mut s = Stats::default();
-        for (model, spend) in usages.values().filter(|(m, _)| m != "<synthetic>") {
-            s.add(model, spend);
-        }
-        s
-    });
+    let mut stats = Stats::default();
+    for (model, spend) in usages.values().filter(|(m, _)| m != "<synthetic>") {
+        stats.add(model, spend);
+    }
+    if let Some(recorded) = cost_state {
+        stats.raise(&recorded);
+    }
     Some(Imported {
         stats,
         context: last_context,
@@ -840,6 +830,48 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(imp.model.as_deref(), Some("opus-5-5"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn messages_copied_from_another_chat_are_not_billed_twice() {
+        let dir = std::env::temp_dir().join(format!("thinkingcode-fork-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.jsonl");
+        let reply = |uuid: &str, parent: &str, forked: bool| {
+            let mut v = json!({"parentUuid":parent,"type":"assistant","uuid":uuid,"isSidechain":false,"message":{"id":uuid,"model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":0,"output_tokens":1_000_000}}});
+            if forked {
+                v["forkedFrom"] = json!({"sessionId":"x","messageUuid":"y"});
+            }
+            v
+        };
+        let lines = [
+            json!({"parentUuid":null,"type":"user","uuid":"u1","cwd":"/tmp","isSidechain":false,"message":{"role":"user","content":"hi"}}),
+            reply("a1", "u1", true),
+            reply("a2", "a1", false),
+        ];
+        std::fs::write(&p, lines.map(|l| l.to_string()).join("\n")).unwrap();
+        let imp = parse_claude(&p, "s", &HashMap::new(), "1".into()).unwrap();
+        assert_eq!(imp.stats.total().output, 1_000_000);
+        assert!((imp.stats.total().cost - 20.0).abs() < 1e-9);
+
+        let spend = |output: u64, cost: f64| Spend {
+            output,
+            cost,
+            priced: cost > 0.0,
+            ..Default::default()
+        };
+        let mut old = Stats::default();
+        old.add("claude-opus-5-5", &spend(2_000_000, 0.0));
+        old.add("claude-fable-5-2", &spend(5, 9.0));
+        assert!(old.raise(&imp.stats));
+        assert_eq!(old.models["claude-opus-5-5"].output, 1_000_000);
+        assert!((old.total().cost - 29.0).abs() < 1e-9);
+        assert!(!old.raise(&imp.stats));
+        assert!(!old.reprice());
+        old.models.get_mut("claude-opus-5-5").unwrap().cost = 0.8;
+        assert!(old.reprice() && !old.reprice());
+        assert!((old.total().cost - 29.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
     }
 

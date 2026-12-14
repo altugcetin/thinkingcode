@@ -205,7 +205,7 @@ pub fn spawn(
             .args(["--allowedTools", "mcp__thinkingcode__recall"]);
     }
     cmd.args(["--settings", &crate::mcp::claude_settings()])
-        .args(["--autocompact", "500k"]);
+        .args(["--autocompact", "1M"]);
     if spec.resume {
         cmd.args(["--resume", &spec.session]);
     } else {
@@ -521,6 +521,28 @@ fn translate(v: &Value, st: &mut ParseState) -> Vec<HarnessEvent> {
                         priced: u.get("costUSD").is_some(),
                     },
                 });
+            }
+            let window = usage
+                .into_iter()
+                .flatten()
+                .max_by_key(|(_, u)| {
+                    [
+                        "inputTokens",
+                        "cacheReadInputTokens",
+                        "cacheCreationInputTokens",
+                    ]
+                    .iter()
+                    .filter_map(|k| u.get(*k).and_then(Value::as_u64))
+                    .sum::<u64>()
+                })
+                .and_then(|(model, u)| {
+                    u.get("contextWindow")
+                        .or_else(|| v.get("modelUsage")?.get(model)?.get("contextWindow"))
+                })
+                .and_then(Value::as_u64)
+                .filter(|w| *w > 0);
+            if window.is_some() {
+                out.push(HarnessEvent::Context { tokens: 0, window });
             }
             let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             let error = if is_error {
