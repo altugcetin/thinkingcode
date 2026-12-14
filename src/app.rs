@@ -362,6 +362,22 @@ impl Pane {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountRow {
+    Account(usize),
+    Add(Harness),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Still,
+    Ambient,
+    Motion,
+}
+
+pub const MOTION_FRAME: Duration = Duration::from_millis(8);
+pub const AMBIENT_FRAME: Duration = Duration::from_millis(16);
+
 pub struct CachedLines {
     pub width: u16,
     pub tools: bool,
@@ -475,8 +491,8 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "account",
         aliases: &["hesap", "accounts"],
-        args: "[name|auto]",
-        desc: "pin an account or see limits",
+        args: "[name|auto|add]",
+        desc: "pin an account, add one or see limits",
     },
     Command {
         name: "attach",
@@ -651,6 +667,13 @@ fn snake(p: &str) -> String {
         }
     }
     out
+}
+
+pub fn missing_cli(h: Harness) -> &'static str {
+    match h {
+        Harness::Claude => "Claude Code is not installed · see code.claude.com/docs/en/setup",
+        Harness::Codex => "Codex CLI is not installed · see developers.openai.com/codex/cli",
+    }
 }
 
 fn resolve_bin(custom: &Option<String>, name: &str) -> String {
@@ -1244,6 +1267,54 @@ impl App {
         m
     }
 
+    pub fn account_rows(&self) -> Vec<AccountRow> {
+        let mut out = Vec::new();
+        for h in Harness::all() {
+            out.extend(
+                self.accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.harness == h)
+                    .map(|(i, _)| AccountRow::Account(i)),
+            );
+            out.push(AccountRow::Add(h));
+        }
+        out
+    }
+
+    fn account_row(&self, want: Option<usize>, h: Harness) -> usize {
+        let rows = self.account_rows();
+        let fallback = self
+            .accounts
+            .iter()
+            .position(|a| a.harness == h)
+            .map(AccountRow::Account)
+            .unwrap_or(AccountRow::Add(h));
+        let want = want.map(AccountRow::Account).unwrap_or(fallback);
+        rows.iter().position(|r| *r == want).unwrap_or(0)
+    }
+
+    pub fn open_accounts(&mut self) {
+        let want = self
+            .predicted_account()
+            .and_then(|id| self.accounts.iter().position(|a| a.id == id));
+        let sel = self.account_row(want, self.target().harness);
+        self.open(Overlay::Accounts { sel });
+    }
+
+    fn add_account(&mut self, harness: Harness) {
+        let form = Overlay::NewAccount {
+            harness,
+            input: LineInput::default(),
+            error: None,
+        };
+        if self.overlay.is_some() && !self.closing {
+            self.overlay = Some(form);
+        } else {
+            self.open(form);
+        }
+    }
+
     pub fn predicted_account(&self) -> Option<String> {
         if let Some(r) = self.current.as_ref().and_then(|t| self.runs.get(t)) {
             return Some(r.account.clone());
@@ -1672,11 +1743,12 @@ impl App {
         }
     }
 
-    pub fn on_tick(&mut self) -> bool {
+    pub fn on_tick(&mut self) -> Pace {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         let mut moving = false;
+        let mut ambient = false;
         moving |= self.sidebar_w.active();
         if !cfg!(test) {
             self.watch_git();
@@ -1690,9 +1762,15 @@ impl App {
             moving |= p.born.elapsed() < Duration::from_millis(300)
                 || p.switched.elapsed() < Duration::from_millis(260);
         }
+        let bars = matches!(self.overlay, Some(Overlay::Accounts { .. }));
         for a in &mut self.accounts {
-            moving |= a.bar_five.step(dt, 5.0);
-            moving |= a.bar_week.step(dt, 5.0);
+            if bars {
+                moving |= a.bar_five.step(dt, 5.0);
+                moving |= a.bar_week.step(dt, 5.0);
+            } else {
+                a.bar_five = Smooth::new(a.bar_five.target);
+                a.bar_week = Smooth::new(a.bar_week.target);
+            }
         }
         for r in self.runs.values_mut() {
             if let Some(p) = &mut r.partial {
@@ -1701,11 +1779,12 @@ impl App {
                     let gap = len - p.shown;
                     let step = (gap * (1.0 - (-dt * 10.0).exp())).max(dt * 70.0).min(gap);
                     p.shown += step;
-                    moving = true;
+                    ambient = true;
                 }
             }
         }
-        moving |= !self.runs.is_empty() || std::mem::take(&mut self.chat_pending);
+        ambient |= !self.runs.is_empty();
+        moving |= std::mem::take(&mut self.chat_pending);
         moving |= self.drag_scroll();
         if let Some(text) = self.copied.take() {
             self.copy_selection(text);
@@ -1730,8 +1809,10 @@ impl App {
             moving = true;
         }
         moving |= self.palette_t.active();
+        let toasts = self.toasts.len();
         self.toasts.retain(|t| now.duration_since(t.born) < t.ttl);
-        moving |= !self.toasts.is_empty();
+        moving |= self.toasts.len() != toasts;
+        ambient |= !self.toasts.is_empty();
         if self.closing && !self.overlay_t.active() {
             self.overlay = None;
             self.closing = false;
@@ -1774,15 +1855,24 @@ impl App {
                 self.claude_idle.remove(&t);
             }
         }
-        if self.thread().is_none_or(|t| t.messages.is_empty())
-            && now.duration_since(self.started).as_millis() % 50 < 17
-        {
-            moving = true;
-        }
+        ambient |= self.panes.iter().any(|p| {
+            let thread = if p.id == self.focused {
+                self.current.as_ref()
+            } else {
+                p.thread.as_ref()
+            };
+            thread
+                .and_then(|t| self.store.threads.get(t))
+                .is_none_or(|t| t.messages.is_empty())
+        });
         if moving {
             self.dirty = true;
+            Pace::Motion
+        } else if ambient {
+            Pace::Ambient
+        } else {
+            Pace::Still
         }
-        moving
     }
 
     fn on_term(&mut self, ev: Event) {
@@ -2131,11 +2221,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('a') => {
-                    let sel = self
-                        .predicted_account()
-                        .and_then(|id| self.accounts.iter().position(|a| a.id == id))
-                        .unwrap_or(0);
-                    self.open(Overlay::Accounts { sel });
+                    self.open_accounts();
                     return;
                 }
                 KeyCode::Char('n') => return self.new_thread(),
@@ -2450,6 +2536,30 @@ impl App {
             "codex" => models(Some(Harness::Codex)),
             "account" | "login" => {
                 let mut out = Vec::new();
+                if c.name == "account" {
+                    for h in Harness::all() {
+                        let insert = format!("/account add {}", h.label());
+                        if insert[9..].starts_with(&q)
+                            || (!q.is_empty() && h.label().starts_with(&q))
+                        {
+                            out.push(Suggestion {
+                                insert,
+                                label: format!("add {}", h.label()),
+                                hint: String::new(),
+                                desc: format!(
+                                    "add a new {} account and log in",
+                                    match h {
+                                        Harness::Claude => "Claude",
+                                        Harness::Codex => "Codex",
+                                    }
+                                ),
+                                logo: Some(h),
+                                command: false,
+                                run: true,
+                            });
+                        }
+                    }
+                }
                 if c.name == "account" && ("oto".contains(&q) || "auto".contains(&q)) {
                     out.push(Suggestion {
                         insert: "/account auto".into(),
@@ -2601,12 +2711,17 @@ impl App {
             }
             "account" => {
                 let q = arg.to_lowercase();
+                let mut words = q.split_whitespace();
+                let first = words.next().unwrap_or("");
                 if q.is_empty() {
-                    let sel = self
-                        .predicted_account()
-                        .and_then(|id| self.accounts.iter().position(|a| a.id == id))
-                        .unwrap_or(0);
-                    self.open(Overlay::Accounts { sel });
+                    self.open_accounts();
+                } else if matches!(first, "add" | "new" | "ekle") {
+                    let h = match words.next() {
+                        Some("codex" | "openai" | "chatgpt") => Harness::Codex,
+                        Some("claude" | "anthropic") => Harness::Claude,
+                        _ => self.target().harness,
+                    };
+                    self.add_account(h);
                 } else if q == "oto" || q == "auto" {
                     self.pin_account(None);
                 } else {
@@ -2804,6 +2919,7 @@ impl App {
                 };
                 match id {
                     Some(id) => self.begin_login(&id, None),
+                    None if arg.is_empty() => self.open_accounts(),
                     None => self.toast("Account not found", true),
                 }
             }
@@ -2977,19 +3093,29 @@ impl App {
                     };
                     true
                 }
-                KeyCode::Enter => match accounts::new_account_dir(*harness, input.text.trim()) {
-                    Ok(dir) => {
-                        let h = *harness;
-                        self.accounts = merge_accounts(std::mem::take(&mut self.accounts));
-                        let id = format!("{}:{}", h.label(), input.text.trim());
-                        self.begin_login(&id, Some(dir));
-                        false
-                    }
-                    Err(e) => {
-                        *error = Some(e.to_string());
+                KeyCode::Enter => {
+                    let h = *harness;
+                    let bin = match h {
+                        Harness::Claude => &self.claude_bin,
+                        Harness::Codex => &self.codex.bin,
+                    };
+                    if !crate::platform::installed(bin) {
+                        *error = Some(missing_cli(h).into());
                         true
+                    } else {
+                        match accounts::new_account_dir(h, &input.text) {
+                            Ok((name, dir)) => {
+                                self.accounts = merge_accounts(std::mem::take(&mut self.accounts));
+                                self.begin_login(&format!("{}:{name}", h.label()), Some(dir));
+                                false
+                            }
+                            Err(e) => {
+                                *error = Some(e.to_string());
+                                true
+                            }
+                        }
                     }
-                },
+                }
                 _ => {
                     input.handle(&k);
                     *error = None;
@@ -2997,7 +3123,17 @@ impl App {
                 }
             },
             Overlay::Accounts { sel } => {
-                let n = self.accounts.len();
+                let rows = self.account_rows();
+                let row = rows.get(*sel).copied();
+                let account = match row {
+                    Some(AccountRow::Account(i)) => self.accounts.get(i).cloned(),
+                    _ => None,
+                };
+                let harness = match (&account, row) {
+                    (Some(a), _) => a.harness,
+                    (None, Some(AccountRow::Add(h))) => h,
+                    _ => self.target().harness,
+                };
                 match k.code {
                     KeyCode::Esc | KeyCode::Char('q') => false,
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -3005,13 +3141,15 @@ impl App {
                         true
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        *sel = (*sel + 1).min(n.saturating_sub(1));
+                        *sel = (*sel + 1).min(rows.len().saturating_sub(1));
                         true
                     }
+                    KeyCode::Enter | KeyCode::Char('l') if account.is_none() => {
+                        return self.add_account(harness);
+                    }
+                    KeyCode::Char('n') => return self.add_account(harness),
                     KeyCode::Enter => {
-                        if let Some(a) = self.accounts.get(*sel).cloned() {
-                            self.pin_account(Some(&a));
-                        }
+                        self.pin_account(account.as_ref());
                         false
                     }
                     KeyCode::Char('a') => {
@@ -3019,23 +3157,10 @@ impl App {
                         false
                     }
                     KeyCode::Char('l') => {
-                        if let Some(id) = self.accounts.get(*sel).map(|a| a.id.clone()) {
-                            self.begin_login(&id, None);
+                        if let Some(a) = account {
+                            self.begin_login(&a.id, None);
                         }
                         false
-                    }
-                    KeyCode::Char('n') => {
-                        let h = self
-                            .accounts
-                            .get(*sel)
-                            .map(|a| a.harness)
-                            .unwrap_or(Harness::Claude);
-                        self.overlay = Some(Overlay::NewAccount {
-                            harness: h,
-                            input: LineInput::default(),
-                            error: None,
-                        });
-                        return;
                     }
                     KeyCode::Char('r') => {
                         self.accounts = merge_accounts(std::mem::take(&mut self.accounts));
@@ -4019,6 +4144,14 @@ impl App {
         };
         let Some(acct) = picked.and_then(|id| self.accounts.iter().find(|a| a.id == id).cloned())
         else {
+            let none = !self
+                .accounts
+                .iter()
+                .any(|a| a.harness == target.harness && a.logged_in);
+            if none && self.overlay.is_none() && self.current.as_deref() == Some(tid) {
+                let sel = self.account_row(None, target.harness);
+                self.open(Overlay::Accounts { sel });
+            }
             self.notice(
                 tid,
                 format!(
@@ -6134,6 +6267,152 @@ mod palette {
             }
         }
         assert!(seen > 3, "{seen}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn accounts_can_be_added_even_when_there_are_none() {
+        let (mut app, root) = app();
+        app.accounts.clear();
+        let welcome = shot(&mut app, 150, 44);
+        assert!(
+            welcome.contains("Ctrl+A   add a Claude or Codex account"),
+            "{welcome}"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.account_rows(),
+            vec![
+                AccountRow::Add(Harness::Claude),
+                AccountRow::Add(Harness::Codex)
+            ]
+        );
+        let view = shot(&mut app, 150, 44);
+        println!("{view}");
+        assert!(view.contains("▌ + Add a Claude account   ⏎ name it"));
+        assert!(view.contains("+ Add a Codex account"));
+        assert!(view.contains("OPENAI · CODEX"));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::NewAccount {
+                harness: Harness::Codex,
+                ..
+            })
+        ));
+        press(&mut app, KeyCode::Tab);
+        app.claude_bin = root.join("no-claude").display().to_string();
+        press(&mut app, KeyCode::Enter);
+        let error = match &app.overlay {
+            Some(Overlay::NewAccount {
+                harness: Harness::Claude,
+                error,
+                ..
+            }) => error.clone(),
+            _ => None,
+        };
+        assert_eq!(error.as_deref(), Some(missing_cli(Harness::Claude)));
+        assert!(shot(&mut app, 150, 44).contains("Claude Code is not installed"));
+        assert!(!root.join("no-claude").exists());
+        app.overlay = None;
+        typed(&mut app, "/account add codex");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::NewAccount {
+                harness: Harness::Codex,
+                ..
+            })
+        ));
+        app.overlay = None;
+        let tid = app.current.clone().unwrap();
+        app.store.threads.get_mut(&tid).unwrap().target.harness = Harness::Claude;
+        typed(&mut app, "hello");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.overlay, Some(Overlay::Accounts { sel: 0 })));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_accounts_screen_starts_on_the_account_in_use() {
+        let (mut app, root) = app();
+        let account = |id: &str, h: Harness| {
+            let mut a = accounts::Account::new(h, id.into(), PathBuf::new(), false);
+            a.id = format!("{}:{id}", h.label());
+            a.logged_in = true;
+            a
+        };
+        app.accounts = vec![
+            account("one", Harness::Claude),
+            account("two", Harness::Claude),
+            account("main", Harness::Codex),
+        ];
+        let tid = app.current.clone().unwrap();
+        let th = app.store.threads.get_mut(&tid).unwrap();
+        th.target.harness = Harness::Codex;
+        th.target.account = "codex:main".into();
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(matches!(app.overlay, Some(Overlay::Accounts { sel: 3 })));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::NewAccount {
+                harness: Harness::Claude,
+                ..
+            })
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_sidebar_slides_in_whole_instead_of_squeezing() {
+        let (mut app, root) = with_reply("hello");
+        let full = shot(&mut app, 150, 44);
+        let half = crate::ui::draw::SIDEBAR_W as usize / 2;
+        let glide = |from: f32, to: f32| crate::ui::anim::Glide {
+            from,
+            to,
+            start: Instant::now() - Duration::from_millis(120),
+            dur: Duration::from_secs(1000),
+        };
+        app.sidebar_w = glide(half as f32, half as f32 + 0.0001);
+        let mid = shot(&mut app, 150, 44);
+        let cols = |s: &str, from: usize, n: usize| -> Vec<String> {
+            s.lines()
+                .take(6)
+                .map(|l| l.chars().skip(from).take(n).collect())
+                .collect()
+        };
+        assert_eq!(cols(&mid, 0, half), cols(&full, half, half), "{mid}");
+        app.sidebar_w = glide(0.0, crate::ui::draw::SIDEBAR_W);
+        assert_eq!(app.on_tick(), Pace::Motion);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn frames_are_only_drawn_when_something_moves() {
+        let (mut app, root) = with_reply("hello");
+        app.sidebar_w = Glide::new(crate::ui::draw::SIDEBAR_W);
+        for p in &mut app.panes {
+            p.born = Instant::now() - Duration::from_secs(5);
+            p.switched = p.born;
+        }
+        app.overlay_t = Tween::new(0.0);
+        app.accent_t = Tween::new(1.0);
+        app.palette_t = Tween::new(0.0);
+        std::thread::sleep(Duration::from_millis(5));
+        app.on_tick();
+        assert_eq!(app.on_tick(), Pace::Still);
+        app.new_thread();
+        for p in &mut app.panes {
+            p.born = Instant::now() - Duration::from_secs(5);
+            p.switched = p.born;
+        }
+        app.dirty = false;
+        assert_eq!(app.on_tick(), Pace::Ambient);
+        assert!(!app.dirty);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -17,12 +17,14 @@ use super::text::{Join, LineText, line_text, pad_to, slice_cells, truncate, word
 use super::theme::{self, Rgb};
 use crate::accounts::provider_usage;
 use crate::app::{
-    App, CachedLines, ChatView, Focus, Overlay, PaneHit, SelectUnit, Selection, SideItem,
+    AccountRow, App, CachedLines, ChatView, Focus, Overlay, PaneHit, SelectUnit, Selection,
+    SideItem,
 };
 use crate::model::{AUTO, Harness, Permission, Spend, fmt_cost, fmt_tokens, fmt_window};
 use crate::update::Status;
 
 pub const SIDEBAR_W: f32 = 32.0;
+const PANE_GLIDE: u64 = 240;
 
 fn fill(buf: &mut Buffer, r: Rect, bg: Rgb) {
     buf.set_style(
@@ -91,7 +93,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         0.0
     };
-    app.sidebar_w.set(side_target, 220);
+    app.sidebar_w.set(side_target, PANE_GLIDE);
     let side_w = (app.sidebar_w.value().round() as u16).min(area.width / 2);
     let status_y = area.bottom().saturating_sub(1);
     let split = !app.zoom && app.panes.len() > 1;
@@ -118,8 +120,23 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         height: area.height,
     };
     app.hits.sidebar = sidebar;
-    if sidebar.width >= 8 {
-        draw_sidebar(f, app, sidebar, status_y, accent, t);
+    if side_w > 0 {
+        let full = Rect {
+            width: (SIDEBAR_W as u16).min(area.width / 2).max(side_w),
+            ..sidebar
+        };
+        let mut drawer = Buffer::empty(full);
+        fill(&mut drawer, full, theme::BG);
+        draw_sidebar(&mut drawer, app, full, status_y, accent, t);
+        let hidden = full.width - side_w;
+        let buf = f.buffer_mut();
+        for y in full.top()..full.bottom() {
+            for x in 0..side_w {
+                if let Some(cell) = buf.cell_mut((full.x + x, y)) {
+                    *cell = drawer[(full.x + hidden + x, y)].clone();
+                }
+            }
+        }
     }
     let mut tiled = Vec::new();
     app.tree.layout(settled, &mut tiled);
@@ -147,7 +164,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 p.born = Instant::now();
             }
             for (g, v) in p.geo.iter_mut().zip(vals) {
-                g.set(v, 240);
+                g.set(v, PANE_GLIDE);
             }
         }
     }
@@ -236,9 +253,8 @@ fn gradient_border(buf: &mut Buffer, r: Rect, a: Rgb, b: Rgb, t: f32) {
     }
 }
 
-fn draw_sidebar(f: &mut Frame, app: &mut App, r: Rect, status_y: u16, accent: Rgb, t: f32) {
+fn draw_sidebar(buf: &mut Buffer, app: &mut App, r: Rect, status_y: u16, accent: Rgb, t: f32) {
     let focused = app.focus == Focus::Sidebar && app.overlay.is_none();
-    let buf = f.buffer_mut();
     let x = r.x + 2;
     let w = r.width.saturating_sub(5) as usize;
     let edge = r.right().saturating_sub(1);
@@ -989,7 +1005,9 @@ fn welcome(f: &mut Frame, app: &App, r: Rect, anchor: Rect, accent: Rgb, t: f32)
         lines.push(Line::default());
     }
     if !compact {
-        let keys = [
+        let first = (count(Harness::Claude) + count(Harness::Codex) == 0)
+            .then_some(("Ctrl+A", "add a Claude or Codex account"));
+        let keys = first.into_iter().chain([
             ("/", "commands"),
             ("/model", "change model or harness"),
             ("/account", "accounts and limits"),
@@ -997,7 +1015,7 @@ fn welcome(f: &mut Frame, app: &App, r: Rect, anchor: Rect, accent: Rgb, t: f32)
             ("/usage", "limits, tokens and cost"),
             ("Ctrl+V", "paste an image or video"),
             ("F1 / F2", "sidebar / all shortcuts"),
-        ];
+        ]);
         for (k, d) in keys {
             lines.push(Line::from(vec![
                 Span::styled(format!("{k:>9}   "), theme::fg(accent)),
@@ -2800,11 +2818,9 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
             rect
         }
         Overlay::Accounts { sel } => {
-            let groups = Harness::all()
-                .iter()
-                .filter(|h| app.accounts.iter().any(|a| a.harness == **h))
-                .count() as u16;
-            let h = (app.accounts.len() as u16 + groups * 2 + 7).min(area.height.saturating_sub(2));
+            let rows = app.account_rows();
+            let groups = Harness::all().len() as u16;
+            let h = (rows.len() as u16 + groups * 2 + 6).min(area.height.saturating_sub(2));
             let rect = frame_rect(area, 108, h, p);
             let inner = frame(f, rect, "Accounts and limits", accent);
             let buf = f.buffer_mut();
@@ -2813,15 +2829,19 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
             let mut y = inner.y;
             let mut last: Option<Harness> = None;
             let bar_w = if inner.width > 96 { 12 } else { 8 };
-            for (i, a) in app.accounts.iter().enumerate() {
+            for (i, row) in rows.iter().enumerate() {
                 if y >= inner.bottom().saturating_sub(2) {
                     break;
                 }
-                if last != Some(a.harness) {
+                let group = match row {
+                    AccountRow::Account(k) => app.accounts[*k].harness,
+                    AccountRow::Add(h) => *h,
+                };
+                if last != Some(group) {
                     if last.is_some() {
                         y += 1;
                     }
-                    let name = match a.harness {
+                    let name = match group {
                         Harness::Claude => "ANTHROPIC · CLAUDE",
                         Harness::Codex => "OPENAI · CODEX",
                     };
@@ -2830,15 +2850,52 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                         inner.x,
                         y,
                         vec![
-                            logo(a.harness),
+                            logo(group),
                             Span::styled(format!("  {name}"), theme::bold(theme::FAINT)),
                         ],
                         inner.width,
                     );
                     y += 1;
-                    last = Some(a.harness);
+                    last = Some(group);
                 }
                 let selected = i == *sel;
+                let a = match row {
+                    AccountRow::Account(k) => &app.accounts[*k],
+                    AccountRow::Add(h) => {
+                        let ha = theme::accent(*h);
+                        let bg = if selected { select(ha) } else { theme::OVERLAY };
+                        let vendor = match h {
+                            Harness::Claude => "Claude",
+                            Harness::Codex => "Codex",
+                        };
+                        let mut spans = vec![
+                            Span::styled(if selected { "▌" } else { " " }, theme::fgb(ha, bg)),
+                            Span::styled(" + ", theme::fgb(ha, bg)),
+                            Span::styled(
+                                format!("Add a {vendor} account"),
+                                if selected {
+                                    theme::fgb(theme::FG, bg).add_modifier(Modifier::BOLD)
+                                } else {
+                                    theme::fgb(theme::DIM, bg)
+                                },
+                            ),
+                        ];
+                        if selected {
+                            spans.push(Span::styled(
+                                "   ⏎ name it, then log in in the browser",
+                                theme::fgb(theme::FAINT, bg),
+                            ));
+                        }
+                        let line = Line::from(pad_spans(
+                            spans,
+                            inner.width as usize,
+                            theme::fgb(theme::TEXT, bg),
+                        ));
+                        buf.set_line(inner.x, y, &line, inner.width);
+                        y += 1;
+                        continue;
+                    }
+                };
                 let bg = if selected {
                     select(theme::accent(a.harness))
                 } else {
@@ -2955,7 +3012,7 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                 inner.x,
                 inner.bottom().saturating_sub(1),
                 vec![Span::styled(
-                    "↑↓ choose   ⏎ pin   a auto   l log in   n new account   r refresh   esc close",
+                    "↑↓ choose   ⏎ pin or add   a auto   l log in   n new account   r refresh   esc close",
                     theme::fg(theme::FAINT),
                 )],
                 inner.width,
@@ -3112,7 +3169,14 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                 buf,
                 inner.x,
                 inner.y + 2,
-                vec![Span::styled("Account name", theme::fg(theme::DIM))],
+                vec![Span::styled(
+                    if crate::accounts::takes_default(*harness, "") {
+                        "Account name  ·  leave empty for the default account"
+                    } else {
+                        "Account name"
+                    },
+                    theme::fg(theme::DIM),
+                )],
                 inner.width,
             );
             put(
@@ -3125,15 +3189,22 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                 ],
                 inner.width,
             );
-            let dir = format!(
-                "~/.{}-{}",
-                harness.label(),
-                if input.text.is_empty() {
-                    "<name>"
-                } else {
-                    input.text.trim()
-                }
-            );
+            let dir = if crate::accounts::takes_default(*harness, &input.text) {
+                format!(
+                    "~/.{0}  ·  also used when you run {0} yourself",
+                    harness.label()
+                )
+            } else {
+                format!(
+                    "~/.{}-{}",
+                    harness.label(),
+                    if input.text.trim().is_empty() {
+                        "<name>"
+                    } else {
+                        input.text.trim()
+                    }
+                )
+            };
             put(
                 buf,
                 inner.x,
@@ -3241,7 +3312,10 @@ fn draw_overlay(f: &mut Frame, app: &App, area: Rect, accent: Rgb, t: f32, p: f3
                     "select text, word or line · copied on release",
                 ),
                 ("Ctrl+P  ·  /model", "model / harness, context carries over"),
-                ("Ctrl+A  ·  /account", "accounts, limits, login"),
+                (
+                    "Ctrl+A  ·  /account",
+                    "accounts, limits, login, add an account",
+                ),
                 ("/usage", "limits per account and provider, tokens, cost"),
                 ("/update  ·  /restart", "update now  ·  restart the app"),
                 ("Ctrl+E  ·  Ctrl+Y", "effort  ·  permission mode"),

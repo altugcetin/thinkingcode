@@ -59,7 +59,11 @@ cargo install --locked --git https://github.com/altugcetin/thinkingcode
 
 Run `thinkingcode` inside a project folder, type a message and press `Enter`. Press `/` for commands and `F2` for all shortcuts.
 
-To add another subscription, press `Ctrl+A`, then `n`, and give the account a name. Accounts already kept in `~/.claude-<name>` and `~/.codex-<name>` are found automatically.
+To add a subscription, press `Ctrl+A`, choose **Add a Claude account** or **Add a Codex account**, and log in in your browser. This also works before you have any account.
+
+- The first account of each kind goes to `~/.claude` or `~/.codex`, so the `claude` and `codex` commands use it too.
+- Later accounts need a name and get their own folder, such as `~/.claude-work`.
+- Accounts already kept in these folders are found automatically.
 
 > **New chats start in `bypass` mode: Claude and Codex run commands and edit files without asking.** Press `Ctrl+Y` or use `/perm` to switch to `ask` or `auto-edit`. Your choice is kept for new chats.
 
@@ -84,7 +88,7 @@ To add another subscription, press `Ctrl+A`, then `n`, and give the account a na
 | Key | Action |
 | --- | --- |
 | `Ctrl+P` | Choose the model, effort and account |
-| `Ctrl+A` | Accounts, limits and login |
+| `Ctrl+A` | Accounts, limits, login and adding an account |
 | `Ctrl+E` | Change the reasoning effort |
 | `Ctrl+Y` | Change the permission mode |
 | `Ctrl+N` | New chat |
@@ -126,6 +130,7 @@ To add another subscription, press `Ctrl+A`, then `n`, and give the account a na
 | `/model [name]` | Choose a model from Claude or Codex |
 | `/claude [model]`, `/codex [model]` | Switch to Claude Code or Codex |
 | `/account [name\|auto]` | Use one account, or pick automatically |
+| `/account add [claude\|codex]` | Add an account and log in |
 | `/login [account]` | Log in to an account |
 | `/effort [level]` | Reasoning effort |
 | `/perm [ask\|auto-edit\|bypass]` | Permission mode |

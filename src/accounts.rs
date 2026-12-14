@@ -103,8 +103,8 @@ pub fn home() -> PathBuf {
 pub fn discover() -> Vec<Account> {
     let h = home();
     let mut out = Vec::new();
-    let mut claude_dirs = vec![(String::from("default"), h.join(".claude"), true)];
-    let mut codex_dirs = vec![(String::from("default"), h.join(".codex"), true)];
+    let mut claude_dirs = vec![(String::from("default"), default_home(Harness::Claude), true)];
+    let mut codex_dirs = vec![(String::from("default"), default_home(Harness::Codex), true)];
     let mut extra: Vec<(String, PathBuf, bool)> = Vec::new();
     if let Ok(rd) = fs::read_dir(&h) {
         for e in rd.flatten() {
@@ -294,13 +294,46 @@ pub fn provider_usage(accounts: &[Account], harness: Harness, threshold: f64) ->
     }
 }
 
-pub fn new_account_dir(harness: Harness, name: &str) -> anyhow::Result<PathBuf> {
-    if !valid_name(name) || name == "default" {
+pub fn default_home(harness: Harness) -> PathBuf {
+    default_home_in(&home(), harness)
+}
+
+fn default_home_in(base: &Path, harness: Harness) -> PathBuf {
+    base.join(format!(".{}", harness.label()))
+}
+
+pub fn takes_default(harness: Harness, name: &str) -> bool {
+    takes_default_in(&home(), harness, name)
+}
+
+fn takes_default_in(base: &Path, harness: Harness, name: &str) -> bool {
+    matches!(name.trim(), "" | "default") && !default_home_in(base, harness).exists()
+}
+
+pub fn new_account_dir(harness: Harness, name: &str) -> anyhow::Result<(String, PathBuf)> {
+    new_account_dir_in(&home(), harness, name)
+}
+
+fn new_account_dir_in(
+    base: &Path,
+    harness: Harness,
+    name: &str,
+) -> anyhow::Result<(String, PathBuf)> {
+    let name = name.trim();
+    let (name, dir) = if takes_default_in(base, harness, name) {
+        ("default".to_string(), default_home_in(base, harness))
+    } else if name.is_empty() {
+        anyhow::bail!("type a name for the account, for example work");
+    } else if name == "default" || !valid_name(name) {
         anyhow::bail!(
-            "invalid name: start with a letter or digit and use only letters, digits, - and _"
+            "pick another name: start with a letter or digit and use only letters, digits, - and _"
         );
-    }
-    let dir = home().join(format!(".{}-{}", harness.label(), name));
+    } else {
+        (
+            name.to_string(),
+            base.join(format!(".{}-{}", harness.label(), name)),
+        )
+    };
     if dir.exists() {
         anyhow::bail!("{} already exists", dir.display());
     }
@@ -311,19 +344,19 @@ pub fn new_account_dir(harness: Harness, name: &str) -> anyhow::Result<PathBuf> 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
     if harness == Harness::Claude
-        && let Some(shared) = shared_claude_projects()
+        && let Some(shared) = shared_claude_projects(base)
     {
         crate::platform::link_dir(&shared, &dir.join("projects"));
     }
-    Ok(dir)
+    Ok((name, dir))
 }
 
-pub fn shared_claude_projects() -> Option<PathBuf> {
-    let link = home().join(".claude").join("projects");
+pub fn shared_claude_projects(base: &Path) -> Option<PathBuf> {
+    let link = base.join(".claude").join("projects");
     if link.is_symlink() {
         return fs::canonicalize(&link).ok();
     }
-    for e in fs::read_dir(home()).ok()?.flatten() {
+    for e in fs::read_dir(base).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with(".claude-") {
             let p = e.path().join("projects");
@@ -428,6 +461,28 @@ mod tests {
         a.usage.five_reset = five.map(|_| now() + 600);
         a.usage.week_reset = week.map(|w| now() + 1000 + w as i64);
         a
+    }
+
+    #[test]
+    fn the_first_account_becomes_the_default_and_later_ones_need_a_name() {
+        let base =
+            std::env::temp_dir().join(format!("thinkingcode-acct-{}", crate::model::new_id()));
+        fs::create_dir_all(&base).unwrap();
+        for h in Harness::all() {
+            assert!(takes_default_in(&base, h, ""));
+            let (name, dir) = new_account_dir_in(&base, h, " ").unwrap();
+            assert_eq!(name, "default");
+            assert_eq!(dir, base.join(format!(".{}", h.label())));
+            assert!(dir.is_dir() && !takes_default_in(&base, h, ""));
+            assert!(new_account_dir_in(&base, h, "").is_err());
+            assert!(new_account_dir_in(&base, h, "default").is_err());
+            assert!(new_account_dir_in(&base, h, "-bad").is_err());
+            let (name, dir) = new_account_dir_in(&base, h, "work").unwrap();
+            assert_eq!(name, "work");
+            assert_eq!(dir, base.join(format!(".{}-work", h.label())));
+            assert!(new_account_dir_in(&base, h, "work").is_err());
+        }
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

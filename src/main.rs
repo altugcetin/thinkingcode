@@ -38,7 +38,7 @@ use ratatui::crossterm::{execute, queue};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-use crate::app::{App, Suspend};
+use crate::app::{AMBIENT_FRAME, App, MOTION_FRAME, Pace, Suspend};
 use crate::bus::{AppMsg, Bus};
 
 type Term = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
@@ -200,12 +200,13 @@ async fn run(
     rx: &mut mpsc::UnboundedReceiver<AppMsg>,
     input: &Input,
 ) -> Result<()> {
-    let mut tick = tokio::time::interval(Duration::from_millis(16));
+    let mut tick = tokio::time::interval(MOTION_FRAME);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut trace =
         std::env::var_os("THINKINGCODE_TRACE").and_then(|p| std::fs::File::create(p).ok());
     let origin = std::time::Instant::now();
     render(term, app)?;
+    let mut drawn = std::time::Instant::now();
     loop {
         tokio::select! {
             m = rx.recv() => match m {
@@ -226,11 +227,14 @@ async fn run(
             },
             _ = tick.tick() => {
                 let t = std::time::Instant::now();
-                app.on_tick();
+                let pace = app.on_tick();
                 let ticked = t.elapsed();
-                if app.dirty {
+                let ambient = pace == Pace::Ambient
+                    && drawn.elapsed() + MOTION_FRAME / 2 >= AMBIENT_FRAME;
+                if app.dirty || ambient {
                     let d = std::time::Instant::now();
                     render(term, app)?;
+                    drawn = d;
                     app.dirty = false;
                     if let Some(f) = trace.as_mut() {
                         use std::io::Write;

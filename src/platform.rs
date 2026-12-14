@@ -24,6 +24,20 @@ pub fn program(name: &str) -> String {
     find_program(name, &dirs).unwrap_or_else(|| name.to_string())
 }
 
+pub fn installed(bin: &str) -> bool {
+    if bin.chars().any(has_separator) {
+        return Path::new(bin).is_file();
+    }
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if cfg!(windows) {
+        find_program(bin, &dirs).is_some()
+    } else {
+        dirs.iter().any(|d| d.join(bin).is_file())
+    }
+}
+
 fn find_program(name: &str, dirs: &[PathBuf]) -> Option<String> {
     ["exe", "cmd", "bat"].iter().find_map(|ext| {
         dirs.iter()
