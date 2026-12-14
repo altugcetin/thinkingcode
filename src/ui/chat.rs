@@ -84,22 +84,14 @@ fn user_lines(text: &str, width: usize) -> Vec<Line<'static>> {
     let body = theme::fgb(theme::FG, bg);
     let mut out = vec![Line::default()];
     let w = width.saturating_sub(1).max(8);
-    for (i, para) in text.split('\n').enumerate() {
-        let first = if i == 0 {
-            vec![Span::styled(
-                " ❯ ",
-                theme::bold(theme::USER).bg(theme::c(bg)),
-            )]
-        } else {
-            vec![Span::styled("   ", body)]
-        };
-        let rest = vec![Span::styled("   ", body)];
+    for para in text.split('\n') {
+        let bar = vec![Span::styled("┃  ", theme::fgb(theme::USER, bg))];
         let chip = theme::bold(theme::USER).bg(theme::c(bg));
         let spans = crate::attach::chips(para)
             .into_iter()
             .map(|(t, on)| Span::styled(t, if on { chip } else { body }))
             .collect();
-        for mut l in wrap(spans, w, first, rest) {
+        for mut l in wrap(spans, w, bar.clone(), bar) {
             let lw = l.width();
             if lw < width {
                 l.spans.push(Span::styled(" ".repeat(width - lw), body));
@@ -459,7 +451,6 @@ pub fn live_lines(
             theme::fg(theme::FAINT),
         ));
     }
-    status.push(Span::styled("  esc to stop", theme::fg(theme::FAINT)));
     out.push(Line::from(status));
     out
 }

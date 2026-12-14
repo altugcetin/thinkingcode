@@ -7,7 +7,7 @@ install_thinkingcode() {
         Darwin-arm64) asset=thinkingcode-macos-aarch64 ;;
         Darwin-x86_64) asset=thinkingcode-macos-x86_64 ;;
         *)
-            echo "No prebuilt binary for $(uname -s) $(uname -m), build from source instead." >&2
+            echo "No prebuilt binary for $(uname -s) $(uname -m), install from git instead." >&2
             return 1
             ;;
     esac
@@ -15,10 +15,12 @@ install_thinkingcode() {
     mkdir -p "$dir"
     tmp=$(mktemp -d "$dir/.thinkingcode.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
-    if command -v gh > /dev/null 2>&1 && gh auth token > /dev/null 2>&1; then
-        gh release download --repo "$repo" --pattern "$asset" --dir "$tmp"
-    else
-        curl --proto '=https' -fsSL "https://github.com/$repo/releases/latest/download/$asset" -o "$tmp/$asset"
+    url="https://github.com/$repo/releases/latest/download/$asset"
+    if ! curl --proto '=https' -fsL "$url" -o "$tmp/$asset"; then
+        if ! command -v gh > /dev/null 2>&1 || ! gh release download --repo "$repo" --pattern "$asset" --dir "$tmp" --clobber; then
+            echo "Could not download $url" >&2
+            return 1
+        fi
     fi
     chmod 755 "$tmp/$asset"
     version=$("$tmp/$asset" --version)

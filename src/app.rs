@@ -5658,7 +5658,7 @@ mod live {
             let title = rows
                 .iter()
                 .enumerate()
-                .find_map(|(y, r)| r.find("a s t r o").map(|b| (y, r[..b].chars().count())));
+                .find_map(|(y, r)| r.find("/model").map(|b| (y, r[..b].chars().count())));
             println!(
                 "KARE {step:>2} ({:>3} ms) çerçeve köşeleri {edges:?} · başlık sütunu {title:?}",
                 step * 16

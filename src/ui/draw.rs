@@ -94,7 +94,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.sidebar_w.set(side_target, 220);
     let side_w = (app.sidebar_w.value().round() as u16).min(area.width / 2);
     let status_y = area.bottom().saturating_sub(1);
-    let gap = if area.height >= 20 { 1 } else { 0 };
+    let split = !app.zoom && app.panes.len() > 1;
+    let gap = if split && area.height >= 20 { 1 } else { 0 };
     let top = area.y + 1;
     let space = |sw: u16| {
         let left = area.x + sw.min(area.width / 2) + 2;
@@ -168,6 +169,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             height: 1,
         },
         accent,
+        t,
     );
     let input = app.hits.input;
     draw_palette(f, app, input, accent);
@@ -470,31 +472,33 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, r: Rect, status_y: u16, accent: Rg
     put(buf, x, status_y, spans, w as u16 + 1);
 }
 
-fn pane_target_spans(
+fn composer_meta(
     app: &App,
     thread: Option<&String>,
     focused: bool,
+    multi: bool,
     accent: Rgb,
 ) -> Vec<Span<'static>> {
     let target = thread
         .and_then(|t| app.store.threads.get(t))
         .map(|t| t.target.clone())
         .unwrap_or_else(|| app.store.state.settings.default_target.clone());
+    let soft = theme::fg(if focused { theme::DIM } else { theme::FAINT });
+    let name = match target.harness {
+        Harness::Claude => "Claude",
+        Harness::Codex => "Codex",
+    };
     let color = if focused {
         accent
     } else {
-        theme::lerp(theme::accent(target.harness), theme::BG, 0.35)
+        theme::lerp(accent, theme::BG, 0.35)
     };
     let mut spans = vec![
-        Span::raw(" "),
-        Span::styled(target.harness.glyph().to_string(), theme::bold(color)),
+        Span::styled(name, theme::fg(color)),
+        Span::styled(" · ", theme::fg(theme::FAINT)),
         Span::styled(
-            format!(
-                " {} · {}",
-                target.harness.label(),
-                app.model_label(target.harness, &target.model)
-            ),
-            theme::fg(if focused { theme::TEXT } else { theme::DIM }),
+            app.model_label(target.harness, &target.model),
+            theme::fg(if focused { theme::FG } else { theme::DIM }),
         ),
     ];
     if let Some(p) = &target.program {
@@ -503,27 +507,52 @@ fn pane_target_spans(
             theme::fg(theme::WARN),
         ));
     }
-    spans.push(Span::styled(
-        format!(
-            " · {} ",
-            target.effort.as_deref().unwrap_or("default effort")
-        ),
-        theme::fg(if focused { theme::DIM } else { theme::FAINT }),
-    ));
-    spans.push(Span::styled(
-        format!(
-            "· {} ",
-            app.account_label(thread.map(String::as_str), &target)
-        ),
-        theme::fg(if focused { theme::DIM } else { theme::FAINT }),
-    ));
-    if let Some((tokens, limit)) = thread.and_then(|t| app.context_info(t)) {
+    if let Some(e) = &target.effort {
+        spans.push(Span::styled(format!(" · {e}"), soft));
+    }
+    let next = app
+        .predicted_account()
+        .filter(|_| focused && target.account == AUTO);
+    let account = match &next {
+        Some(id) => format!("@{} auto", id.split_once(':').map_or(id.as_str(), |x| x.1)),
+        None => app.account_label(thread.map(String::as_str), &target),
+    };
+    spans.push(Span::styled(format!(" · {account}"), soft));
+    if multi && let Some((tokens, limit)) = thread.and_then(|t| app.context_info(t)) {
         spans.push(Span::styled(
-            format!("· ctx {}/{} ", fmt_tokens(tokens), fmt_tokens(limit)),
-            theme::fg(if focused { theme::DIM } else { theme::FAINT }),
+            format!(" · ctx {}/{}", fmt_tokens(tokens), fmt_tokens(limit)),
+            soft,
         ));
     }
     spans
+}
+
+fn scanner(t: f32, accent: Rgb, bg: Rgb) -> Vec<Span<'static>> {
+    const CELLS: usize = 8;
+    let phase = (t / 1.3).fract() * 2.0;
+    let forward = phase < 1.0;
+    let way = smoothstep(if forward { phase } else { 2.0 - phase });
+    let head = way * (CELLS - 1) as f32;
+    (0..CELLS)
+        .map(|i| {
+            let behind = if forward {
+                head - i as f32
+            } else {
+                i as f32 - head
+            };
+            let glow = if behind >= 0.0 {
+                1.0 - behind / 4.0
+            } else {
+                1.0 + behind
+            }
+            .clamp(0.0, 1.0);
+            let rest = theme::lerp(bg, accent, 0.4);
+            Span::styled(
+                if glow > 0.1 { "■" } else { "·" },
+                theme::fg(theme::lerp(rest, accent, glow)),
+            )
+        })
+        .collect()
 }
 
 fn context_bar(fill: f32) -> Vec<Span<'static>> {
@@ -650,12 +679,6 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
             .border_style(theme::fg(border))
             .style(Style::default().bg(theme::c(theme::BG)))
             .title(Line::from(head))
-            .title_bottom(Line::from(pane_target_spans(
-                app,
-                thread.as_ref(),
-                is_focused,
-                accent,
-            )))
             .title(
                 Line::from(Span::styled(
                     if label.is_empty() {
@@ -698,35 +721,10 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
         } else {
             &app.pane(id).unwrap().editor
         };
-        let (rows, _) = editor.layout(inner.width.saturating_sub(2) as usize);
-        let ih = (rows.len().clamp(1, 6) as u16).min(inner.height.saturating_sub(3));
-        let input = Rect {
-            x: inner.x,
-            y: inner.bottom().saturating_sub(ih),
-            width: inner.width,
-            height: ih,
-        };
-        let sep = input.y.saturating_sub(1);
-        let line_color = if typing {
-            theme::lerp(accent, theme::BG, 0.5)
-        } else {
-            theme::RULE
-        };
-        put(
-            f.buffer_mut(),
-            inner.x,
-            sep,
-            vec![Span::styled(
-                "─".repeat(inner.width as usize),
-                theme::fg(line_color),
-            )],
-            inner.width,
-        );
+        let input = composer_rect(inner, editor, 6);
         let chat = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width,
-            height: sep.saturating_sub(inner.y),
+            height: input.y.saturating_sub(inner.y + 1),
+            ..inner
         };
         (chat, input, target.width.saturating_sub(7) as usize)
     } else {
@@ -763,14 +761,12 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
         } else {
             &app.pane(id).unwrap().editor
         };
-        let (rows, _) = editor.layout(rect.width.saturating_sub(6) as usize);
-        let ih = (rows.len().clamp(1, 8) as u16) + 2;
-        let input = Rect {
-            x: rect.x,
-            y: rect.bottom().saturating_sub(ih),
-            width: rect.width,
-            height: ih,
+        let area = Rect {
+            x: rect.x + 1,
+            width: rect.width - 1,
+            ..rect
         };
+        let input = composer_rect(area, editor, 8);
         let chat_y = rect.y + 2;
         let chat = Rect {
             x: rect.x + 1,
@@ -815,23 +811,19 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
     } else {
         &app.pane(id).unwrap().editor
     };
-    let text_rect = if multi {
-        draw_input_rows(f, editor, input_rect, accent, typing, running, t)
-    } else {
-        draw_input_box(f, editor, input_rect, accent, typing, running, t)
-    };
+    let meta = composer_meta(app, thread.as_ref(), is_focused, multi, accent);
+    draw_composer(
+        f,
+        editor,
+        input_rect,
+        meta,
+        accent,
+        typing,
+        running.then_some(t),
+        !is_focused,
+    );
     if is_focused {
-        app.hits.input = if multi {
-            Rect {
-                x: input_rect.x.saturating_sub(2),
-                y: input_rect.y.saturating_sub(1),
-                width: input_rect.width + 4,
-                height: input_rect.height + 2,
-            }
-        } else {
-            input_rect
-        };
-        let _ = text_rect;
+        app.hits.input = input_rect;
     }
     if let Some(p) = app.pane(id) {
         let age = p.born.elapsed().as_secs_f32();
@@ -864,25 +856,15 @@ fn draw_pane(f: &mut Frame, app: &mut App, id: u64, rect: Rect, target: Rect, mu
 
 fn welcome(f: &mut Frame, app: &App, r: Rect, anchor: Rect, accent: Rgb, t: f32) {
     let buf = f.buffer_mut();
-    let title = "T h i n k i n g C o d e";
-    let mut spans = vec![Span::styled("✦   ", theme::bold(theme::FG))];
-    for (i, ch) in title.chars().enumerate() {
-        let k = ((t * 1.1 - i as f32 * 0.28).sin() + 1.0) / 2.0;
-        spans.push(Span::styled(
-            ch.to_string(),
-            theme::bold(theme::lerp(theme::DIM, theme::FG, smoothstep(k))),
-        ));
-    }
     let count = |h: Harness| {
         app.accounts
             .iter()
             .filter(|a| a.harness == h && a.logged_in)
             .count()
     };
-    let target = app.target();
-    let compact_probe = anchor;
-    let compact = compact_probe.height < 20 || compact_probe.width < 56;
-    let mut lines: Vec<Line<'static>> = vec![Line::from(spans), Line::default()];
+    let compact = anchor.height < 20 || anchor.width < 56;
+    let mut lines = super::logo::lines(anchor.width as usize, anchor.height as usize, t);
+    lines.push(Line::default());
     if !compact {
         lines.push(Line::from(vec![
             logo(Harness::Claude),
@@ -899,26 +881,7 @@ fn welcome(f: &mut Frame, app: &App, r: Rect, anchor: Rect, accent: Rgb, t: f32)
         ]));
         lines.push(Line::default());
     }
-    lines.push(Line::from(vec![
-        Span::styled("now  ", theme::fg(theme::FAINT)),
-        logo(target.harness),
-        Span::styled(
-            format!(
-                " {} · {}",
-                target.harness.label(),
-                app.model_label(target.harness, &target.model)
-            ),
-            theme::fg(accent),
-        ),
-    ]));
-    lines.push(Line::default());
-    if compact {
-        lines.push(Line::from(Span::styled(
-            "type a message  ·  / commands",
-            theme::fg(theme::FAINT),
-        )));
-    } else {
-        lines.push(Line::default());
+    if !compact {
         let keys = [
             ("/", "commands"),
             ("/model", "change model or harness"),
@@ -1288,14 +1251,6 @@ fn paint_selection(
     Some(text)
 }
 
-fn prompt(accent: Rgb, typing: bool, running: bool, t: f32) -> Span<'static> {
-    if running {
-        Span::styled(spinner(t).to_string(), theme::fg(accent))
-    } else {
-        Span::styled("❯", theme::bold(if typing { accent } else { theme::FAINT }))
-    }
-}
-
 fn editor_text(
     f: &mut Frame,
     editor: &Editor,
@@ -1360,79 +1315,75 @@ fn editor_text(
     }
 }
 
-fn draw_input_box(
+fn composer_rect(area: Rect, editor: &Editor, most: usize) -> Rect {
+    let (rows, _) = editor.layout(area.width.saturating_sub(5) as usize);
+    let extra = if area.height >= 18 { 4 } else { 2 };
+    let height = (rows.len().clamp(1, most) as u16 + extra)
+        .min(area.height.saturating_sub(1))
+        .max(3);
+    Rect {
+        y: area.bottom().saturating_sub(height),
+        height,
+        ..area
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_composer(
     f: &mut Frame,
     editor: &Editor,
     r: Rect,
+    meta: Vec<Span<'static>>,
     accent: Rgb,
     typing: bool,
-    running: bool,
-    t: f32,
-) -> Rect {
-    let border = if typing {
-        theme::lerp(accent, theme::BG, 0.15)
+    running: Option<f32>,
+    scan: bool,
+) {
+    if r.width < 10 || r.height < 3 {
+        return;
+    }
+    let bar = if typing {
+        accent
     } else {
-        theme::BORDER
+        theme::lerp(accent, theme::BG, 0.6)
     };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::fg(border))
-        .style(Style::default().bg(theme::c(theme::BG)));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    put(
-        f.buffer_mut(),
-        inner.x + 1,
-        inner.y,
-        vec![prompt(accent, typing, running, t)],
-        1,
-    );
+    let body = Rect {
+        height: r.height - 1,
+        ..r
+    };
+    let buf = f.buffer_mut();
+    fill(buf, body, theme::FIELD);
+    for y in body.y..body.bottom() {
+        put(buf, r.x, y, vec![Span::styled("┃", theme::fg(bar))], 1);
+    }
+    let edge = vec![
+        Span::styled("╹", theme::fg(bar)),
+        Span::styled("▀".repeat(r.width as usize - 1), theme::fg(theme::FIELD)),
+    ];
+    put(buf, r.x, body.bottom(), edge, r.width);
+    let pad = u16::from(r.height >= 5 && body.height >= 4);
     let text = Rect {
-        x: inner.x + 3,
-        y: inner.y,
-        width: inner.width.saturating_sub(4),
-        height: inner.height,
+        x: r.x + 3,
+        y: r.y + pad,
+        width: r.width - 5,
+        height: body.height - 1 - 2 * pad,
     };
-    editor_text(f, editor, text, accent, typing, running);
-    text
+    let mut room = text.width;
+    if let Some(t) = running.filter(|_| scan && room > 30) {
+        room -= 10;
+        let dots = scanner(t, accent, theme::FIELD);
+        put(buf, text.right() - 8, body.bottom() - 1, dots, 8);
+    }
+    put(buf, text.x, body.bottom() - 1, meta, room);
+    editor_text(f, editor, text, accent, typing, running.is_some());
 }
 
-fn draw_input_rows(
-    f: &mut Frame,
-    editor: &Editor,
-    r: Rect,
-    accent: Rgb,
-    typing: bool,
-    running: bool,
-    t: f32,
-) -> Rect {
-    put(
-        f.buffer_mut(),
-        r.x,
-        r.y,
-        vec![prompt(accent, typing, running, t)],
-        1,
-    );
-    let text = Rect {
-        x: r.x + 2,
-        y: r.y,
-        width: r.width.saturating_sub(2),
-        height: r.height,
-    };
-    editor_text(f, editor, text, accent, typing, running);
-    text
-}
-
-fn status_spans(app: &App, accent: Rgb, trim: u8) -> Vec<Span<'static>> {
+fn status_spans(app: &App, accent: Rgb, t: f32, trim: u8) -> Vec<Span<'static>> {
     let target = app.target();
     let permission = app
         .thread()
         .map(|t| t.permission)
         .unwrap_or(app.store.state.settings.permission);
-    let pill = Style::default()
-        .fg(theme::c(theme::BG))
-        .bg(theme::c(accent))
-        .add_modifier(Modifier::BOLD);
     let mut spans = Vec::new();
     if app.focus == Focus::Sidebar && app.overlay.is_none() {
         spans.push(Span::styled(
@@ -1459,55 +1410,32 @@ fn status_spans(app: &App, accent: Rgb, trim: u8) -> Vec<Span<'static>> {
         spans.push(Span::styled(label, theme::fgb(theme::FG, theme::RAISED)));
         spans.push(Span::raw(" "));
     }
-    spans.push(Span::styled(format!(" {} ", target.harness.glyph()), pill));
-    spans.push(Span::styled(
-        if trim < 4 {
-            format!(
-                "{} · {} ",
-                target.harness.label(),
-                app.model_label(target.harness, &target.model)
-            )
-        } else {
-            format!("{} ", app.model_label(target.harness, &target.model))
-        },
-        pill,
-    ));
-    if let Some(e) = &target.effort {
-        spans.push(Span::styled(
-            format!(" {e} "),
-            theme::fgb(theme::TEXT, theme::RAISED),
-        ));
+    let running = app
+        .current
+        .as_ref()
+        .is_some_and(|c| app.runs.contains_key(c));
+    if running {
+        spans.extend(scanner(t, accent, theme::BG));
+        spans.push(Span::styled("  esc ", theme::fg(theme::FG)));
+        spans.push(Span::styled("interrupt   ", theme::fg(theme::DIM)));
     }
-    spans.push(Span::raw(if trim < 4 { "   " } else { " " }));
     match app.predicted_account() {
         Some(id) => {
-            let a = app.accounts.iter().find(|a| a.id == id);
-            let name = id
-                .split_once(':')
-                .map(|x| x.1.to_string())
-                .unwrap_or(id.clone());
-            spans.push(Span::styled("@", theme::fg(theme::FAINT)));
-            spans.push(Span::styled(name, theme::fg(theme::TEXT)));
-            if target.account == AUTO && trim < 4 {
-                spans.push(Span::styled(" auto", theme::fg(theme::FAINT)));
-            }
-            if let Some(a) = a {
-                for (label, v) in [("5h", a.usage.five_now()), ("7d", a.usage.week_now())] {
-                    if let Some(v) = v.filter(|_| trim < 4) {
-                        spans.push(Span::styled(
-                            format!("   {label} "),
-                            theme::fg(theme::FAINT),
-                        ));
-                        spans.push(Span::styled(
-                            format!("{v:.0}%"),
-                            theme::fg(theme::usage_color(v as f32)),
-                        ));
-                    }
+            let usage = app.accounts.iter().find(|a| a.id == id).map(|a| &a.usage);
+            let windows = usage.map_or([None, None], |u| [u.five_now(), u.week_now()]);
+            for (label, v) in ["5h", "7d"].iter().zip(windows) {
+                if let Some(v) = v.filter(|_| trim < 4) {
+                    spans.push(Span::styled(format!("{label} "), theme::fg(theme::FAINT)));
+                    spans.push(Span::styled(
+                        format!("{v:.0}%"),
+                        theme::fg(theme::usage_color(v as f32)),
+                    ));
+                    spans.push(Span::raw("   "));
                 }
             }
         }
         None => spans.push(Span::styled(
-            format!("no {} account", target.harness.label()),
+            format!("no {} account   ", target.harness.label()),
             theme::fg(theme::ERR),
         )),
     }
@@ -1525,8 +1453,7 @@ fn status_spans(app: &App, accent: Rgb, trim: u8) -> Vec<Span<'static>> {
         } else {
             theme::ERR
         };
-        let gap = if trim < 4 { "   ctx " } else { " ctx " };
-        spans.push(Span::styled(gap, theme::fg(theme::FAINT)));
+        spans.push(Span::styled("ctx ", theme::fg(theme::FAINT)));
         if trim < 1 {
             spans.extend(context_bar(fill));
             spans.push(Span::raw(" "));
@@ -1537,27 +1464,25 @@ fn status_spans(app: &App, accent: Rgb, trim: u8) -> Vec<Span<'static>> {
             format!("{:.0}%", fill * 100.0)
         };
         spans.push(Span::styled(label, theme::fg(color)));
+        spans.push(Span::raw(if trim < 4 { "   " } else { " " }));
     }
     if !app.store.state.settings.lossless {
-        spans.push(Span::styled("  lossless off", theme::fg(theme::WARN)));
+        spans.push(Span::styled("lossless off   ", theme::fg(theme::WARN)));
     }
-    let perms = match trim {
-        0..3 => "   perms ",
-        3 => "   ",
-        _ => " ",
-    };
-    spans.push(Span::styled(perms, theme::fg(theme::FAINT)));
+    if trim < 3 {
+        spans.push(Span::styled("perms ", theme::fg(theme::FAINT)));
+    }
     spans.push(Span::styled(permission.label(), theme::fg(pcolor)));
     spans
 }
 
-fn draw_status(f: &mut Frame, app: &App, r: Rect, accent: Rgb) {
+fn draw_status(f: &mut Frame, app: &App, r: Rect, accent: Rgb, t: f32) {
     let buf = f.buffer_mut();
     let wide = |s: &Vec<Span>| s.iter().map(|s| s.content.width()).sum::<usize>();
     let spans = (0..4)
-        .map(|trim| status_spans(app, accent, trim))
+        .map(|trim| status_spans(app, accent, t, trim))
         .find(|s| wide(s) <= r.width as usize)
-        .unwrap_or_else(|| status_spans(app, accent, 4));
+        .unwrap_or_else(|| status_spans(app, accent, t, 4));
     let used = wide(&spans);
     put(buf, r.x, r.y, spans, r.width);
     let options: &[&str] = if app.focus == Focus::Sidebar {

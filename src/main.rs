@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -62,7 +62,8 @@ fn enter() -> Result<()> {
         stdout(),
         EnterAlternateScreen,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        SetCursorStyle::SteadyBlock
     )?;
     let kbd = matches!(terminal::supports_keyboard_enhancement(), Ok(true));
     if kbd {
@@ -83,6 +84,7 @@ fn leave() {
         stdout(),
         DisableBracketedPaste,
         DisableMouseCapture,
+        SetCursorStyle::DefaultUserShape,
         LeaveAlternateScreen,
         Show
     );

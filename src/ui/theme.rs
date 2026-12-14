@@ -8,6 +8,7 @@ pub const BG: Rgb = (0, 0, 0);
 pub const SHADE: Rgb = (0, 0, 0);
 pub const SURFACE: Rgb = (15, 15, 16);
 pub const OVERLAY: Rgb = (9, 9, 10);
+pub const FIELD: Rgb = (20, 20, 22);
 pub const RAISED: Rgb = (28, 28, 30);
 pub const RULE: Rgb = (24, 24, 26);
 pub const BORDER: Rgb = (44, 44, 47);
