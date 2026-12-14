@@ -4511,7 +4511,7 @@ impl App {
                 };
                 let repack = candidate
                     .as_ref()
-                    .and_then(|b| self.repack_mode(tid, b, Harness::Claude));
+                    .and_then(|b| self.repack_mode(tid, b, Harness::Claude, Some(&acct.id)));
                 let reuse = if repack.is_some() {
                     None
                 } else {
@@ -4620,7 +4620,7 @@ impl App {
                 };
                 let repack = candidate
                     .as_ref()
-                    .and_then(|b| self.repack_mode(tid, b, Harness::Codex));
+                    .and_then(|b| self.repack_mode(tid, b, Harness::Codex, None));
                 let reuse = if repack.is_some() {
                     None
                 } else {
@@ -4768,7 +4768,13 @@ impl App {
         self.store.save_thread(tid);
     }
 
-    fn repack_mode(&self, tid: &str, b: &crate::model::Binding, h: Harness) -> Option<Pack> {
+    fn repack_mode(
+        &self,
+        tid: &str,
+        b: &crate::model::Binding,
+        h: Harness,
+        account: Option<&str>,
+    ) -> Option<Pack> {
         if !self.store.state.settings.lossless {
             return None;
         }
@@ -4786,8 +4792,9 @@ impl App {
             return Some(Pack::DEEP);
         }
         let idle = b.used_at > 0 && now() - b.used_at > cold_after;
-        if idle && b.context >= 100_000 {
-            return Some(Pack::LIGHT);
+        let moved = account.is_some_and(|a| a != b.account);
+        if (idle || moved) && b.context >= 60_000 {
+            return Some(Pack::FOLD);
         }
         None
     }
@@ -7448,17 +7455,17 @@ mod palette {
             packer: 0,
         };
         assert_eq!(
-            app.repack_mode(&tid, &b(50_000, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(50_000, 10, 0), Harness::Claude, None),
             None,
             "sıcak ve küçük: aynen sürer"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(190_000, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(190_000, 10, 0), Harness::Claude, None),
             None,
             "pencere 1M ama 190k henüz paketlenmez"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(210_000, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(210_000, 10, 0), Harness::Claude, None),
             Some(Pack::DEEP),
             "büyük: derin paket"
         );
@@ -7466,38 +7473,49 @@ mod palette {
         tight.floor = 180_000;
         tight.packer = crate::model::PACKER;
         assert_eq!(
-            app.repack_mode(&tid, &tight, Harness::Claude),
+            app.repack_mode(&tid, &tight, Harness::Claude, None),
             None,
             "son paket 180k'da kaldıysa hemen tekrar paketlemez"
         );
         tight.context = 280_000;
         assert_eq!(
-            app.repack_mode(&tid, &tight, Harness::Claude),
+            app.repack_mode(&tid, &tight, Harness::Claude, None),
             Some(Pack::DEEP)
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(150_000, 7_200, 0), Harness::Claude),
-            Some(Pack::LIGHT),
-            "soğuk önbellek: hafif paket"
+            app.repack_mode(&tid, &b(150_000, 7_200, 0), Harness::Claude, None),
+            Some(Pack::FOLD),
+            "cold cache folds before the rewrite"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(150_000, 600, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(150_000, 600, 0), Harness::Claude, None),
             None,
-            "önbellek sıcakken dokunma"
+            "warm cache stays untouched"
+        );
+        let warm = b(150_000, 600, 0);
+        assert_eq!(
+            app.repack_mode(&tid, &warm, Harness::Claude, Some(&warm.account)),
+            None,
+            "same account keeps its warm cache"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(190_000, 10, 258_400), Harness::Codex),
+            app.repack_mode(&tid, &warm, Harness::Claude, Some("claude:other")),
+            Some(Pack::FOLD),
+            "a new account has no cache, so fold before rewriting"
+        );
+        assert_eq!(
+            app.repack_mode(&tid, &b(190_000, 10, 258_400), Harness::Codex, None),
             Some(Pack::DEEP)
         );
         app.repack_next.insert(tid.clone());
         assert_eq!(
-            app.repack_mode(&tid, &b(10, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(10, 10, 0), Harness::Claude, None),
             Some(Pack::DEEP),
             "/repack zorlar"
         );
         app.store.state.settings.lossless = false;
         assert_eq!(
-            app.repack_mode(&tid, &b(900_000, 10, 0), Harness::Claude),
+            app.repack_mode(&tid, &b(900_000, 10, 0), Harness::Claude, None),
             None,
             "kapalıyken hiç paketleme yok"
         );

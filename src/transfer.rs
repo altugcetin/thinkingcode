@@ -50,8 +50,8 @@ impl Pack {
     pub const FOLD: Pack = Pack {
         min_output: 256,
         min_input: 512,
-        keep_recent: 10,
-        detail: 20,
+        keep_recent: 8,
+        detail: 16,
         fold: true,
     };
     const LADDER: [Pack; 4] = [Pack::LIGHT, Pack::DEEP, Pack::MAX, Pack::FOLD];
@@ -1042,7 +1042,7 @@ mod tests {
             }
         }
         assert_eq!(uses, results, "every kept call still has its result");
-        assert_eq!(uses.len(), 10, "the last 10 calls stay as real calls");
+        assert_eq!(uses.len(), 8, "the last 8 calls stay as real calls");
         assert!(stats.archived >= 110);
         let first = &folds[0];
         assert!(
