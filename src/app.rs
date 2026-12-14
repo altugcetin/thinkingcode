@@ -427,7 +427,7 @@ pub enum Pace {
     Motion,
 }
 
-pub const CLAUDE_PACK_AT: u64 = 200_000;
+pub const CLAUDE_PACK_AT: u64 = 360_000;
 
 pub const MOTION_FRAME: Duration = Duration::from_millis(8);
 pub const AMBIENT_FRAME: Duration = Duration::from_millis(16);
@@ -7202,7 +7202,7 @@ mod palette {
             app.store.threads.get_mut(&tid).unwrap().target.model = model.into();
             assert_eq!(app.context_info(&tid).unwrap().1, want, "{model}");
         }
-        assert_eq!(App::pack_at(Harness::Claude, 1_000_000), 200_000);
+        assert_eq!(App::pack_at(Harness::Claude, 1_000_000), 360_000);
         assert_eq!(App::pack_at(Harness::Claude, 200_000), 160_000);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -7473,24 +7473,24 @@ mod palette {
             "sıcak ve küçük: aynen sürer"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(190_000, 10, 0), Harness::Claude, None),
+            app.repack_mode(&tid, &b(300_000, 10, 0), Harness::Claude, None),
             None,
-            "pencere 1M ama 190k henüz paketlenmez"
+            "warm cache under 360k is left alone"
         );
         assert_eq!(
-            app.repack_mode(&tid, &b(210_000, 10, 0), Harness::Claude, None),
+            app.repack_mode(&tid, &b(370_000, 10, 0), Harness::Claude, None),
             Some(Pack::DEEP),
             "büyük: derin paket"
         );
-        let mut tight = b(230_000, 10, 0);
-        tight.floor = 180_000;
+        let mut tight = b(380_000, 10, 0);
+        tight.floor = 300_000;
         tight.packer = crate::model::PACKER;
         assert_eq!(
             app.repack_mode(&tid, &tight, Harness::Claude, None),
             None,
             "son paket 180k'da kaldıysa hemen tekrar paketlemez"
         );
-        tight.context = 280_000;
+        tight.context = 460_000;
         assert_eq!(
             app.repack_mode(&tid, &tight, Harness::Claude, None),
             Some(Pack::DEEP)
